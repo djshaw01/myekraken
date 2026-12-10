@@ -1,6 +1,6 @@
 use half::f16;
 use myekraken_core::*;
-use myekraken_render::{VISUALIZER_WGSL, WgpuVisualizerRenderer};
+use myekraken_render::{VISUALIZER_WGSL, WgpuVisualizerRenderer, wave_uses_tiled_kernel};
 use std::collections::{HashMap, HashSet};
 
 struct GpuHarness {
@@ -9,6 +9,7 @@ struct GpuHarness {
     translate: wgpu::ComputePipeline,
     feedback: wgpu::ComputePipeline,
     wave: wgpu::ComputePipeline,
+    wave_tiled: wgpu::ComputePipeline,
     present: wgpu::ComputePipeline,
     common_bgl: wgpu::BindGroupLayout,
     scalar_io_bgl: wgpu::BindGroupLayout,
@@ -178,6 +179,7 @@ impl GpuHarness {
             translate: mk(&scalar_layout, "translate_kernel"),
             feedback: mk(&scalar_layout, "feedback_kernel"),
             wave: mk(&wave_layout, "wave_kernel"),
+            wave_tiled: mk(&wave_layout, "wave_tiled_kernel"),
             present: mk(&present_layout, "present_kernel"),
             device,
             queue,
@@ -472,7 +474,12 @@ impl GpuHarness {
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.wave);
+            let pipeline = if wave_uses_tiled_kernel(u.wave_id) {
+                &self.wave_tiled
+            } else {
+                &self.wave
+            };
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &cbg, &[]);
             pass.set_bind_group(1, &io, &[]);
             pass.set_bind_group(2, &extra, &[]);
@@ -910,6 +917,11 @@ fn classic_overwrite_retro_grid_advection_and_controls_verified() {
     // simulationDimensions
     assert_eq!(WgpuVisualizerRenderer::simulation_dimensions(2560, 1600, true), (400, 250));
     assert_eq!(WgpuVisualizerRenderer::simulation_dimensions(2560, 1600, false), (2560, 1600));
+    // 5K full screen is capped to the simulation pixel budget, preserving aspect ratio.
+    let (cap_w, cap_h) = WgpuVisualizerRenderer::simulation_dimensions(5120, 2880, false);
+    assert!((cap_w as u64) * (cap_h as u64) <= myekraken_render::MAX_SIMULATION_PIXELS);
+    assert!(cap_w >= 2690 && cap_h >= 1510, "cap=({cap_w},{cap_h})");
+    assert!(((cap_w as f64 / cap_h as f64) - 16.0 / 9.0).abs() < 0.01);
 
     // Output RGB Gamma: preserves pure black, brightens midtones when < 1.0, darkens when > 1.0.
     let mut ramp = vec![0.0_f32; 64 * 64];

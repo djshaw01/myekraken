@@ -6,8 +6,8 @@ use myekraken_audio::{
 use myekraken_core::{
     AudioAnalyzer, AudioAnalyzerMetrics, AudioFeatureFrame, AutomaticSelectionController,
     ColorTable, DisplayTransform, FeedbackEffect, Palette, PresetField, PresetRandomizer,
-    PresetStore, RealtimeAudioHub, SplitMix64, TranslationMap, VisualParameters, VisualPreset,
-    WaveEffect,
+    PresetStore, RealtimeAudioHub, RenderConfiguration, SplitMix64, TranslationMap,
+    VisualParameters, VisualPreset, WaveEffect,
 };
 use myekraken_render::{RendererMetrics, WgpuVisualizerRenderer};
 use std::sync::Arc;
@@ -91,6 +91,9 @@ struct MyeKrakenApp {
     analyzer_metrics: AudioAnalyzerMetrics,
     renderer_metrics: RendererMetrics,
     toast_msg: Option<(String, Instant)>,
+    /// Render configuration derived from `selected_preset`; rebuilt only when the preset
+    /// changes instead of regenerating the 256-entry palette and table every frame.
+    cached_render_config: Option<(VisualPreset, RenderConfiguration)>,
 }
 
 impl MyeKrakenApp {
@@ -164,11 +167,23 @@ impl MyeKrakenApp {
             analyzer_metrics: AudioAnalyzerMetrics::default(),
             renderer_metrics: RendererMetrics::default(),
             toast_msg: None,
+            cached_render_config: None,
         };
         if app.selected_source.is_some() {
             app.start_selected_source();
         }
         app
+    }
+
+    fn current_render_configuration(&mut self) -> RenderConfiguration {
+        match &self.cached_render_config {
+            Some((preset, config)) if *preset == self.selected_preset => config.clone(),
+            _ => {
+                let config = self.selected_preset.render_configuration();
+                self.cached_render_config = Some((self.selected_preset.clone(), config.clone()));
+                config
+            }
+        }
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
@@ -1267,7 +1282,7 @@ impl eframe::App for MyeKrakenApp {
             if let Some(render_state) = frame.wgpu_render_state() {
                 let features = self.analyzer.snapshots.copy();
                 let waveform = self.audio_hub.waveforms.copy();
-                let config = self.selected_preset.render_configuration();
+                let config = self.current_render_configuration();
 
                 let resized = self.visualizer.ensure_size(
                     &render_state.device,

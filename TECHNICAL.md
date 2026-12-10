@@ -117,6 +117,8 @@ Deliver bit-consistent, high-FPS Cthugha visuals across macOS (Metal), Windows (
   - With translation (`translation_id != 0`): `A → translate_kernel → B → feedback_kernel → scratch → wave_kernel → B → present_kernel → present_output`.
   - Without translation (`TranslationMap::None`): `A → feedback_kernel → scratch → wave_kernel → B → present_kernel → present_output`.
   - Swaps retained index `A ↔ B` after encoding.
+  - Without `retro_grid`, the simulation runs at drawable resolution up to `MAX_SIMULATION_PIXELS` (`2560×1600`); larger drawables (4K/5K/6K full screen) scale the simulation down, preserving aspect, and `present_kernel` upsamples it with the linear sampler.
+  - Palette and intensity-table buffers are re-uploaded only when their contents change.
 - **Dynamic Retro Grid & Sub-Texel Dithering:**
   - When `retro_grid` is enabled, simulation textures resize to `400 × clamp(round(400 / aspect), 180, 320)` (preserving circular proportions for aspect ratios `1.25:1`–`2.22:1`, including `16:10` → `400×250`).
   - `resolve_advected_uv` applies unbiased golden-ratio temporal dithering to sub-texel advection steps before nearest-neighbor sampling so slow animation speeds and quiet audio never freeze motion.
@@ -125,7 +127,7 @@ Deliver bit-consistent, high-FPS Cthugha visuals across macOS (Metal), Windows (
 - **WGSL Compute Kernels (`visualizer.wgsl`):**
   - `translate_kernel`: All 7 translation warps anchored at `(center_x, center_y)` with audio-surged, speed-scaled warp strength.
   - `feedback_kernel`: All 10 feedback dynamics (`flameUp`, `flameSide`, `water`, `skyline`, `weird`, `rippleShear`, `fade`, `solarFlame`, `oilShimmer`, `chromeCell`) with exponential speed-compensated decay `pow(base_decay, speed)` and diffusion `1 - pow(1 - raw_diffusion, speed)`.
-  - `wave_kernel`: All 12 waves (including `filledRibbon`) with seed-time 256-entry intensity table lookup and both additive (`max`) and **Classic Overwrite** (`mix`) compositing.
+  - `wave_kernel` / `wave_tiled_kernel`: All 12 waves (including `filledRibbon`) with seed-time 256-entry intensity table lookup and both additive (`max`) and **Classic Overwrite** (`mix`) compositing (shared `wave_commit`). `lissajous`, `lightning` and `pyro` run in `wave_tiled_kernel` (`wave_uses_tiled_kernel`): each 8×8 workgroup builds the frame's primitive geometry once in workgroup memory and flags only the primitives whose reach overlaps the tile, so pixels skip primitives that cannot change their result. The other 9 waves use the barrier-free `wave_kernel`.
   - `present_kernel`: All 9 centered `DisplayTransform` UV folds around `(0.5, 0.5)`, 256-stop RGBA palette mapping, black-preserving `palette_modulation`, and post-palette RGB `gamma` (`0.40–2.20`, default `1.00`) output shaping.
 
 ---

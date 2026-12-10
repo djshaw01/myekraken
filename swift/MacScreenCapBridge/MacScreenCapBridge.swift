@@ -5,12 +5,14 @@ import Foundation
 import ScreenCaptureKit
 import Synchronization
 
-private let kStatusOk: Int32 = 0
-private let kStatusPermissionDenied: Int32 = 1
-private let kStatusSourceUnavailable: Int32 = 2
-private let kStatusUnsupportedFormat: Int32 = 3
-private let kStatusStreamFailed: Int32 = 4
-private let kStatusInvalidArg: Int32 = 5
+private let kStatusOk = MkScStatus(MK_SC_OK)
+private let kStatusPermissionDenied = MkScStatus(MK_SC_ERR_PERMISSION_DENIED)
+private let kStatusSourceUnavailable = MkScStatus(MK_SC_ERR_SOURCE_UNAVAILABLE)
+private let kStatusUnsupportedFormat = MkScStatus(MK_SC_ERR_UNSUPPORTED_FORMAT)
+private let kStatusStreamFailed = MkScStatus(MK_SC_ERR_STREAM_FAILED)
+private let kStatusInvalidArg = MkScStatus(MK_SC_ERR_INVALID_ARG)
+private let kSourceKindDisplay = MkScSourceKind(MK_SC_KIND_DISPLAY)
+private let kSourceKindApplication = MkScSourceKind(MK_SC_KIND_APPLICATION)
 
 private func writeError(_ message: String, buf: UnsafeMutablePointer<CChar>?, len: UInt32) {
     guard let buf, len > 1 else { return }
@@ -106,7 +108,7 @@ private final class ScreenCapBridgeBox: NSObject, SCStreamOutput, SCStreamDelega
         sampleQueue.sync {}
     }
 
-    private func emitEventOnce(status: Int32, message: String) {
+    private func emitEventOnce(status: MkScStatus, message: String) {
         guard isActive.load(ordering: .acquiring) else { return }
         let (exchanged, _) = didEmitEvent.compareExchange(
             expected: false,
@@ -261,7 +263,7 @@ public func mk_sc_request_permission() -> Bool {
 }
 
 @_cdecl("mk_sc_list_sources")
-public func mk_sc_list_sources(_ outList: UnsafeMutablePointer<MkScSourceList>?) -> Int32 {
+public func mk_sc_list_sources(_ outList: UnsafeMutablePointer<MkScSourceList>?) -> MkScStatus {
     guard let outList else { return kStatusInvalidArg }
     outList.pointee = MkScSourceList(items: nil, count: 0)
     guard CGPreflightScreenCaptureAccess() else {
@@ -278,7 +280,7 @@ public func mk_sc_list_sources(_ outList: UnsafeMutablePointer<MkScSourceList>?)
         let nameStr = "System Audio (Display \(display.displayID))"
         results.append(
             MkScSourceInfo(
-                kind: 1,
+                kind: kSourceKindDisplay,
                 display_id: display.displayID,
                 process_id: 0,
                 id_utf8: strdup(idStr),
@@ -296,7 +298,7 @@ public func mk_sc_list_sources(_ outList: UnsafeMutablePointer<MkScSourceList>?)
         if seen.insert(app.bundleIdentifier).inserted {
             results.append(
                 MkScSourceInfo(
-                    kind: 2,
+                    kind: kSourceKindApplication,
                     display_id: 0,
                     process_id: app.processID,
                     id_utf8: strdup(app.bundleIdentifier),
@@ -339,7 +341,7 @@ public func mk_sc_start_system(
     _ outStream: UnsafeMutablePointer<UnsafeMutableRawPointer?>?,
     _ errBuf: UnsafeMutablePointer<CChar>?,
     _ errBufLen: UInt32
-) -> Int32 {
+) -> MkScStatus {
     guard let onAudio, let outStream else { return kStatusInvalidArg }
     outStream.pointee = nil
 
@@ -375,7 +377,7 @@ public func mk_sc_start_application(
     _ outStream: UnsafeMutablePointer<UnsafeMutableRawPointer?>?,
     _ errBuf: UnsafeMutablePointer<CChar>?,
     _ errBufLen: UInt32
-) -> Int32 {
+) -> MkScStatus {
     guard let bundleIDUTF8, let onAudio, let outStream else { return kStatusInvalidArg }
     outStream.pointee = nil
     let bundleID = String(cString: bundleIDUTF8)

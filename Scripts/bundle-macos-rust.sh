@@ -65,7 +65,7 @@ sed \
   "${ROOT_DIR}/Config/Info.plist" > "${CONTENTS}/Info.plist"
 
 # Inject AppIcon keys and compile Assets.xcassets into AppIcon.icns + Assets.car before moving into .app
-if command -v xcrun >/dev/null 2>&1 && [ -d "${ROOT_DIR}/MyeKraken/Resources/Assets.xcassets" ]; then
+if command -v xcrun >/dev/null 2>&1 && [ -d "${ROOT_DIR}/packaging/macos/Assets.xcassets" ]; then
   PARTIAL_PLIST="${ROOT_DIR}/build/assetcatalog_partial.plist"
   xcrun actool \
     --compile "${RES_DIR}" \
@@ -73,7 +73,7 @@ if command -v xcrun >/dev/null 2>&1 && [ -d "${ROOT_DIR}/MyeKraken/Resources/Ass
     --minimum-deployment-target 15.0 \
     --app-icon AppIcon \
     --output-partial-info-plist "${PARTIAL_PLIST}" \
-    "${ROOT_DIR}/MyeKraken/Resources/Assets.xcassets" >/dev/null
+    "${ROOT_DIR}/packaging/macos/Assets.xcassets" >/dev/null
   /usr/libexec/PlistBuddy -c "Merge ${PARTIAL_PLIST}" "${CONTENTS}/Info.plist" >/dev/null 2>&1 || true
   rm -f "${PARTIAL_PLIST}"
 fi

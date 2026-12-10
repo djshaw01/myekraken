@@ -1,19 +1,11 @@
-.PHONY: build test audit run clean bundle swift-generate swift-clean swift-build swift-test
+.PHONY: build test audit run clean bundle
 
-XCODEPROJ := MyeKraken.xcodeproj
-SCHEME := MyeKraken
 CARGO := $(shell command -v cargo || echo /opt/homebrew/bin/cargo)
 
 require-cargo:
 	@test -x "$(CARGO)" || (echo 'Install Rust via rustup or Homebrew: brew install rust' >&2; exit 1)
 
-require-xcode:
-	@command -v xcodebuild >/dev/null || (echo 'Install Xcode command-line tools: xcode-select --install' >&2; exit 1)
-
-require-xcodegen:
-	@command -v xcodegen >/dev/null || (echo 'Install XcodeGen: brew install xcodegen' >&2; exit 1)
-
-# --- Rust + wgpu + egui cross-platform targets (default on rust-wgpu branch) ---
+# --- Rust + wgpu + egui cross-platform targets ---
 
 build: require-cargo
 	@if [ "$$(uname -s)" = "Darwin" ]; then \
@@ -51,20 +43,3 @@ run: build
 clean: require-cargo
 	"$(CARGO)" clean
 	rm -rf build/MyeKraken.app
-
-# --- Legacy native Swift/Metal macOS targets ---
-
-swift-generate: require-xcodegen
-	xcodegen generate
-
-swift-clean: require-xcode
-	@test -d $(XCODEPROJ) || (echo 'Missing $(XCODEPROJ); run make swift-generate' >&2; exit 1)
-	xcodebuild -project $(XCODEPROJ) -scheme $(SCHEME) -configuration Debug -destination 'platform=macOS' clean
-
-swift-build: require-xcode
-	@test -d $(XCODEPROJ) || (echo 'Missing $(XCODEPROJ); run make swift-generate' >&2; exit 1)
-	xcodebuild -project $(XCODEPROJ) -scheme $(SCHEME) -configuration Debug -destination 'platform=macOS' CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO 'OTHER_CODE_SIGN_FLAGS=-r=designated\ =>\ identifier\ "com.myekraken.MyeKraken"' build
-
-swift-test: require-xcode
-	@test -d $(XCODEPROJ) || (echo 'Missing $(XCODEPROJ); run make swift-generate' >&2; exit 1)
-	xcodebuild -project $(XCODEPROJ) -scheme $(SCHEME) -destination 'platform=macOS' CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO test

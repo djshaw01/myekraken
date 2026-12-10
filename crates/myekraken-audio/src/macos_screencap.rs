@@ -3,6 +3,17 @@ use myekraken_core::RealtimeSampleSink;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::Arc;
 
+type MkScSourceKind = i32;
+type MkScStatus = i32;
+
+const MK_SC_KIND_DISPLAY: MkScSourceKind = 1;
+const MK_SC_KIND_APPLICATION: MkScSourceKind = 2;
+
+const MK_SC_OK: MkScStatus = 0;
+const MK_SC_ERR_PERMISSION_DENIED: MkScStatus = 1;
+const MK_SC_ERR_SOURCE_UNAVAILABLE: MkScStatus = 2;
+const MK_SC_ERR_UNSUPPORTED_FORMAT: MkScStatus = 3;
+
 #[repr(C)]
 struct MkScStream {
     _private: [u8; 0],
@@ -10,7 +21,7 @@ struct MkScStream {
 
 #[repr(C)]
 struct MkScSourceInfo {
-    kind: i32,
+    kind: MkScSourceKind,
     display_id: u32,
     process_id: i32,
     id_utf8: *const c_char,
@@ -25,12 +36,12 @@ struct MkScSourceList {
 
 type MkScAudioCallback =
     extern "C" fn(*mut c_void, *const f32, *const f32, u32, f64, u64);
-type MkScEventCallback = extern "C" fn(*mut c_void, i32, *const c_char);
+type MkScEventCallback = extern "C" fn(*mut c_void, MkScStatus, *const c_char);
 
 unsafe extern "C" {
     fn mk_sc_has_permission() -> bool;
     fn mk_sc_request_permission() -> bool;
-    fn mk_sc_list_sources(out_list: *mut MkScSourceList) -> i32;
+    fn mk_sc_list_sources(out_list: *mut MkScSourceList) -> MkScStatus;
     fn mk_sc_free_source_list(list: MkScSourceList);
     fn mk_sc_start_system(
         display_id: u32,
@@ -40,7 +51,7 @@ unsafe extern "C" {
         out_stream: *mut *mut MkScStream,
         err_buf: *mut c_char,
         err_buf_len: u32,
-    ) -> i32;
+    ) -> MkScStatus;
     fn mk_sc_start_application(
         bundle_id_utf8: *const c_char,
         on_audio: MkScAudioCallback,
@@ -49,7 +60,7 @@ unsafe extern "C" {
         out_stream: *mut *mut MkScStream,
         err_buf: *mut c_char,
         err_buf_len: u32,
-    ) -> i32;
+    ) -> MkScStatus;
     fn mk_sc_stop(stream: *mut MkScStream);
 }
 
@@ -82,7 +93,7 @@ extern "C" fn audio_trampoline(
     });
 }
 
-extern "C" fn event_trampoline(user_data: *mut c_void, _status: i32, msg: *const c_char) {
+extern "C" fn event_trampoline(user_data: *mut c_void, _status: MkScStatus, msg: *const c_char) {
     let _ = std::panic::catch_unwind(|| {
         if user_data.is_null() {
             return;
@@ -111,7 +122,7 @@ pub fn list_sources() -> (Vec<AudioSourceDescriptor>, Vec<AudioSourceDescriptor>
         count: 0,
     };
     let status = unsafe { mk_sc_list_sources(&mut list) };
-    if status != 0 || list.items.is_null() || list.count == 0 {
+    if status != MK_SC_OK || list.items.is_null() || list.count == 0 {
         return (Vec::new(), Vec::new());
     }
     let slice = unsafe { std::slice::from_raw_parts(list.items, list.count as usize) };
@@ -132,12 +143,12 @@ pub fn list_sources() -> (Vec<AudioSourceDescriptor>, Vec<AudioSourceDescriptor>
                 .to_string_lossy()
                 .into_owned()
         };
-        if item.kind == 1 {
+        if item.kind == MK_SC_KIND_DISPLAY {
             systems.push(AudioSourceDescriptor::SystemAudio {
                 display_id: item.display_id,
                 name,
             });
-        } else if item.kind == 2 {
+        } else if item.kind == MK_SC_KIND_APPLICATION {
             apps.push(AudioSourceDescriptor::Application {
                 bundle_id: id,
                 name,
@@ -177,7 +188,7 @@ impl MacScreenCapSource {
                 err_buf.len() as u32,
             )
         };
-        if status == 0 && !handle.is_null() {
+        if status == MK_SC_OK && !handle.is_null() {
             Ok(Self { handle, ctx_ptr })
         } else {
             let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
@@ -209,7 +220,7 @@ impl MacScreenCapSource {
                 err_buf.len() as u32,
             )
         };
-        if status == 0 && !handle.is_null() {
+        if status == MK_SC_OK && !handle.is_null() {
             Ok(Self { handle, ctx_ptr })
         } else {
             let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
@@ -221,16 +232,16 @@ impl MacScreenCapSource {
     }
 }
 
-fn map_status(code: i32, msg: String) -> AudioSourceError {
+fn map_status(code: MkScStatus, msg: String) -> AudioSourceError {
     let text = if msg.is_empty() {
         "System audio capture failed.".into()
     } else {
         msg
     };
     match code {
-        1 => AudioSourceError::PermissionDenied(text),
-        2 => AudioSourceError::Unavailable(text),
-        3 => AudioSourceError::Unsupported(text),
+        MK_SC_ERR_PERMISSION_DENIED => AudioSourceError::PermissionDenied(text),
+        MK_SC_ERR_SOURCE_UNAVAILABLE => AudioSourceError::Unavailable(text),
+        MK_SC_ERR_UNSUPPORTED_FORMAT => AudioSourceError::Unsupported(text),
         _ => AudioSourceError::Failed(text),
     }
 }

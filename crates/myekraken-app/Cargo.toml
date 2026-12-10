@@ -32,5 +32,5 @@ priority = "optional"
 assets = [
     ["target/release/myekraken", "usr/bin/myekraken", "755"],
     ["../../packaging/linux/myekraken.desktop", "usr/share/applications/myekraken.desktop", "644"],
-    ["../../MyeKraken/Resources/Assets.xcassets/AppIcon.appiconset/icon_256x256.png", "usr/share/icons/hicolor/256x256/apps/myekraken.png", "644"],
+    ["../../packaging/macos/Assets.xcassets/AppIcon.appiconset/icon_256x256.png", "usr/share/icons/hicolor/256x256/apps/myekraken.png", "644"],
 ]

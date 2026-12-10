@@ -2,8 +2,6 @@
 
 **MyeKraken** is a cross-platform real-time audio visualizer inspired by the classic Cthugha aesthetic, built cleanly from scratch in **Rust**, **wgpu (WGSL)**, **egui/eframe**, **cpal**, **symphonia**, **realfft**, and a small **Swift ScreenCaptureKit FFI bridge** on macOS.
 
-*(The primary application is the portable Rust + `wgpu` + `egui` implementation targeting macOS, Windows, and Linux; the original Swift/Metal macOS project remains intact via `make swift-*` targets.)*
-
 ## Executive Summary
 
 MyeKraken transforms live microphone input, system/application audio, or local audio files (`WAV`, `MP3`, `FLAC`, `AAC`, `OGG`, `M4A`, `AIFF`) into fluid, persistent real-time visuals at 60+ FPS. Rather than dozens of redundant variants, it pairs a curated set of orthogonal composable stages—**12 wave generators**, **10 feedback dynamics**, **7 procedural translation warps**, **9 centered display transforms**, **6 seed-time intensity tables**, and **12 pure-black-anchored color palettes** (including classic Cthugha-inspired **Blue Fire**, **Solar**, **Metallic Chrome**, and **Oil Slick** ramps)—with continuous real-time controls for **Animation Speed**, **Audio Influence**, **Attractor Center (X/Y)**, **Display Gamma**, **Intensity**, **Warp**, **Rotation**, **Diffusion**, **Decay**, and **Symmetry**, plus **Classic Overwrite** seeding and a **Classic 320×200 Grid** retro pixel mode. Built-in perceptual Automatic Gain Control (AGC), a floating 32-band spectrum Diagnostics HUD, 11 curated built-in presets, and live single-key Cthugha controls make it responsive across everything from quiet room microphones to full-volume music playback.

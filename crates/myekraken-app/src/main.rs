@@ -19,7 +19,7 @@ fn main() -> eframe::Result {
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([960.0, 640.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!(
-        "../../../MyeKraken/Resources/Assets.xcassets/AppIcon.appiconset/icon_256x256@2x.png"
+        "../../../packaging/macos/Assets.xcassets/AppIcon.appiconset/icon_256x256@2x.png"
     )) {
         viewport = viewport.with_icon(icon);
     }

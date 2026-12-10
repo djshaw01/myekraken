@@ -1,5 +1,0 @@
-# Exclude legacy v0.1 Swift/Metal app directories from GitHub Linguist language statistics
-# so the repository language bar reflects the active v0.2+ Rust/wgpu codebase.
-MyeKraken/** linguist-vendored
-MyeKrakenTests/** linguist-vendored
-MyeKraken.xcodeproj/** linguist-vendored

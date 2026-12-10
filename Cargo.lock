@@ -1856,7 +1856,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "myekraken-app"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "myekraken-audio",
@@ -1868,7 +1868,7 @@ dependencies = [
 
 [[package]]
 name = "myekraken-audio"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "cpal",
  "directories",
@@ -1883,7 +1883,7 @@ dependencies = [
 
 [[package]]
 name = "myekraken-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "directories",
@@ -1897,7 +1897,7 @@ dependencies = [
 
 [[package]]
 name = "myekraken-render"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "half",

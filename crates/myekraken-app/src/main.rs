@@ -175,15 +175,23 @@ impl MyeKrakenApp {
         app
     }
 
-    fn current_render_configuration(&mut self) -> RenderConfiguration {
-        match &self.cached_render_config {
-            Some((preset, config)) if *preset == self.selected_preset => config.clone(),
-            _ => {
-                let config = self.selected_preset.render_configuration();
-                self.cached_render_config = Some((self.selected_preset.clone(), config.clone()));
-                config
+    fn render_configuration_for<'a>(
+        cache: &'a mut Option<(VisualPreset, RenderConfiguration)>,
+        selected_preset: &VisualPreset,
+    ) -> &'a RenderConfiguration {
+        if let Some((preset, _)) = cache.as_ref() {
+            if preset != selected_preset {
+                *cache = None;
             }
         }
+        &cache
+            .get_or_insert_with(|| {
+                (
+                    selected_preset.clone(),
+                    selected_preset.render_configuration(),
+                )
+            })
+            .1
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
@@ -1282,7 +1290,10 @@ impl eframe::App for MyeKrakenApp {
             if let Some(render_state) = frame.wgpu_render_state() {
                 let features = self.analyzer.snapshots.copy();
                 let waveform = self.audio_hub.waveforms.copy();
-                let config = self.current_render_configuration();
+                let config = Self::render_configuration_for(
+                    &mut self.cached_render_config,
+                    &self.selected_preset,
+                );
 
                 let resized = self.visualizer.ensure_size(
                     &render_state.device,
@@ -1294,7 +1305,7 @@ impl eframe::App for MyeKrakenApp {
                 let recreated = self.visualizer.render_frame(
                     &render_state.device,
                     &render_state.queue,
-                    &config,
+                    config,
                     &features,
                     &waveform,
                     dt,

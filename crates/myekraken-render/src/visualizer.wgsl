@@ -88,6 +88,18 @@ struct WaveState {
 @group(1) @binding(2) var output_rgba_tex: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(3) var<storage, read> palette: array<vec4<f32>, 256>;
 
+// Wave pass workgroup scratch for tile culling (Lissajous, Lightning, Pyro). Each 8x8 tile
+// computes per-frame primitive geometry once and flags only the primitives whose reach
+// overlaps the tile, so pixels skip primitives that cannot change their result.
+const WAVE_MASK_WORDS: u32 = 10u;
+// Largest distance at which a Lightning trunk / branch primitive can still add coverage
+// (trunk halo_r <= 0.008 * 2.3 + 0.0032; branch leg-1 halo <= 0.0048 * 2.2 + 0.0020).
+const LIGHTNING_TRUNK_REACH: f32 = 0.0217;
+const LIGHTNING_BRANCH_REACH: f32 = 0.0127;
+var<workgroup> liss_points: array<vec2<f32>, 320>;
+var<workgroup> wave_scratch: array<vec4<f32>, 48>;
+var<workgroup> wave_mask: array<atomic<u32>, 10>;
+
 fn sample_field(tex: texture_2d<f32>, uv: vec2<f32>, retro: bool) -> f32 {
     if (retro) {
         return textureSampleLevel(tex, nearest_sampler, uv, 0.0).r;
@@ -467,31 +479,128 @@ fn feedback_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(output_scalar_tex, p, vec4<f32>(clamp(value, 0.0, 1.0), 0.0, 0.0, 1.0));
 }
 
+// Range of `mix(x, abs(x), s)` for x in [lo, hi] (piecewise linear, kink at 0).
+fn symmetric_fold_range(lo: f32, hi: f32, s: f32) -> vec2<f32> {
+    let f_lo = mix(lo, abs(lo), s);
+    let f_hi = mix(hi, abs(hi), s);
+    var r = vec2<f32>(min(f_lo, f_hi), max(f_lo, f_hi));
+    if (lo < 0.0 && hi > 0.0) {
+        r = vec2<f32>(min(r.x, 0.0), max(r.y, 0.0));
+    }
+    return r;
+}
+
+// Conservative bounds (lo.xy, hi.xy) of the wave-space coordinate `c` over one 8x8 tile.
+fn wave_tile_bounds(tile: vec2<u32>, dims: vec2<u32>, center: vec2<f32>, cs: f32, sn: f32, symmetry: f32) -> vec4<f32> {
+    let fdims = vec2<f32>(dims);
+    let uv_lo = (vec2<f32>(tile * 8u) + 0.5) / fdims - center;
+    let uv_hi = (vec2<f32>(tile * 8u + 7u) + 0.5) / fdims - center;
+    let k0 = vec2<f32>(cs * uv_lo.x - sn * uv_lo.y, sn * uv_lo.x + cs * uv_lo.y);
+    let k1 = vec2<f32>(cs * uv_hi.x - sn * uv_lo.y, sn * uv_hi.x + cs * uv_lo.y);
+    let k2 = vec2<f32>(cs * uv_lo.x - sn * uv_hi.y, sn * uv_lo.x + cs * uv_hi.y);
+    let k3 = vec2<f32>(cs * uv_hi.x - sn * uv_hi.y, sn * uv_hi.x + cs * uv_hi.y);
+    let r_lo = min(min(k0, k1), min(k2, k3));
+    let r_hi = max(max(k0, k1), max(k2, k3));
+    let fx = symmetric_fold_range(r_lo.x, r_hi.x, symmetry);
+    let fy = symmetric_fold_range(r_lo.y, r_hi.y, symmetry);
+    let eps = 1e-4;
+    return vec4<f32>(fx.x - eps, fy.x - eps, fx.y + eps, fy.y + eps);
+}
+
+fn box_touches_tile(lo: vec2<f32>, hi: vec2<f32>, tb: vec4<f32>) -> bool {
+    return hi.x >= tb.x && lo.x <= tb.z && hi.y >= tb.y && lo.y <= tb.w;
+}
+
+// Per-pixel inputs shared by both wave entry points.
+struct WaveContext {
+    p: vec2<i32>,
+    center: vec2<f32>,
+    cs: f32,
+    sn: f32,
+    centered: vec2<f32>,
+    c: vec2<f32>,
+    seed_uv: vec2<f32>,
+    influence: f32,
+    left: f32,
+    right: f32,
+    wave_mag: f32,
+    audio_energy: f32,
+    dynamic_floor: f32,
+    thickness_boost: f32,
+    amplitude: f32,
+};
+
+fn wave_context(gid: vec2<u32>, dims: vec2<u32>) -> WaveContext {
+    var w: WaveContext;
+    w.p = vec2<i32>(gid);
+    let uv = (vec2<f32>(gid) + 0.5) / vec2<f32>(dims);
+    w.center = vec2<f32>(u.center_x, u.center_y);
+    let angle = (u.rotation - 0.5) * K_TWO_PI;
+    w.cs = cos(angle);
+    w.sn = sin(angle);
+    w.centered = uv - w.center;
+    let rotated = vec2<f32>(w.cs * w.centered.x - w.sn * w.centered.y, w.sn * w.centered.x + w.cs * w.centered.y);
+    w.c = mix(rotated, abs(rotated), u.symmetry);
+    w.seed_uv = w.c + 0.5;
+
+    w.influence = clamp(u.audio_influence, 0.0, 1.0);
+    w.left = sample_wave(0u, w.seed_uv.x) * w.influence;
+    w.right = sample_wave(1u, w.seed_uv.x) * w.influence;
+    w.wave_mag = max(abs(w.left), abs(w.right));
+    w.audio_energy = clamp(max(w.wave_mag, max(u.rms, max(u.peak, u.transient))), 0.0, 1.0);
+    w.dynamic_floor = mix(0.26, 0.04, w.influence);
+    w.thickness_boost = 1.0 + u.bass * 0.75 + u.transient * 0.95;
+    w.amplitude = clamp((abs(w.left) + abs(w.right)) * 0.55 + u.rms * 0.45, 0.0, 1.0);
+    return w;
+}
+
+// Seeds the wave coverage into the retained field and stores the result.
+fn wave_commit(p: vec2<i32>, centered: vec2<f32>, amplitude: f32, coverage: f32, sample_intensity: f32) {
+    let table_mapped = lookup_table(sample_intensity);
+    let seed = coverage * table_mapped;
+
+    let silence = max(amplitude, max(u.peak, u.transient));
+    let baseline = smoothstep(0.06, 0.0, silence) *
+        smoothstep(0.014, 0.0, abs(length(centered) - 0.16 - 0.012 * sin(u.sim_time * 0.04))) * 0.08;
+
+    let retained = textureLoad(input_tex, p, 0).r;
+    let gain = 0.35 + u.intensity * 1.15;
+    let overwrite = (u.render_flags & SHADER_FLAG_OVERWRITE_SEED) != 0u;
+    var value = 0.0;
+    if (overwrite) {
+        let target_val = clamp(table_mapped * gain, 0.0, 1.0);
+        let carved = mix(retained, target_val, clamp(coverage, 0.0, 1.0));
+        value = clamp(max(carved, baseline * gain), 0.0, 1.0);
+    } else {
+        value = clamp(max(retained, (seed + baseline) * gain), 0.0, 1.0);
+    }
+    textureStore(output_scalar_tex, p, vec4<f32>(value, 0.0, 0.0, 1.0));
+}
+
+// Wave seeding for the per-pixel-cheap effects. Lissajous (4), Lightning (6) and Pyro (10)
+// use `wave_tiled_kernel`; see `myekraken_render::wave_entry_point`.
 @compute @workgroup_size(8, 8, 1)
 fn wave_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = textureDimensions(output_scalar_tex);
     if (gid.x >= dims.x || gid.y >= dims.y) {
         return;
     }
-    let p = vec2<i32>(gid.xy);
-    let uv = (vec2<f32>(gid.xy) + 0.5) / vec2<f32>(dims);
-    let center = vec2<f32>(u.center_x, u.center_y);
-    let angle = (u.rotation - 0.5) * K_TWO_PI;
-    let cs = cos(angle);
-    let sn = sin(angle);
-    let centered = uv - center;
-    let rotated = vec2<f32>(cs * centered.x - sn * centered.y, sn * centered.x + cs * centered.y);
-    let c = mix(rotated, abs(rotated), u.symmetry);
-    let seed_uv = c + 0.5;
-
-    let influence = clamp(u.audio_influence, 0.0, 1.0);
-    let left = sample_wave(0u, seed_uv.x) * influence;
-    let right = sample_wave(1u, seed_uv.x) * influence;
-    let wave_mag = max(abs(left), abs(right));
-    let audio_energy = clamp(max(wave_mag, max(u.rms, max(u.peak, u.transient))), 0.0, 1.0);
-    let dynamic_floor = mix(0.26, 0.04, influence);
-    let thickness_boost = 1.0 + u.bass * 0.75 + u.transient * 0.95;
-    let amplitude = clamp((abs(left) + abs(right)) * 0.55 + u.rms * 0.45, 0.0, 1.0);
+    let w = wave_context(gid.xy, dims);
+    let p = w.p;
+    let center = w.center;
+    let cs = w.cs;
+    let sn = w.sn;
+    let centered = w.centered;
+    let c = w.c;
+    let seed_uv = w.seed_uv;
+    let influence = w.influence;
+    let left = w.left;
+    let right = w.right;
+    let wave_mag = w.wave_mag;
+    let audio_energy = w.audio_energy;
+    let dynamic_floor = w.dynamic_floor;
+    let thickness_boost = w.thickness_boost;
+    let amplitude = w.amplitude;
 
     var coverage = 0.0;
     var sample_intensity = amplitude;
@@ -561,32 +670,6 @@ fn wave_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
             coverage = spike_mask * (0.45 + 0.55 * tooth) * smoothstep(0.01, 0.08, max(audio_energy, dynamic_floor));
             sample_intensity = clamp(dynamic_floor + norm_dist * 0.65 + band_boost * 0.35 + u.transient * 0.30, 0.0, 1.0);
         }
-        case 4u: {
-            var min_dist = 10.0;
-            var hit_amp = 0.0;
-            let scale = (0.36 + u.bass * 0.14) * influence;
-            let lw = 0.011 * thickness_boost;
-            let halo_w = lw * 2.3;
-            let pad = vec2<f32>(halo_w);
-            var prev = sample_lissajous_point(0u, scale);
-            for (var i: u32 = 1u; i < SHADER_WAVEFORM_SAMPLES; i = i + 1u) {
-                let next = sample_lissajous_point(i, scale);
-                let lo = min(prev, next) - pad;
-                let hi = max(prev, next) + pad;
-                if (c.x >= lo.x && c.x <= hi.x && c.y >= lo.y && c.y <= hi.y) {
-                    let d = dist_to_segment(c, prev, next);
-                    if (d < min_dist) {
-                        min_dist = d;
-                        hit_amp = length(prev + next) * 0.5;
-                    }
-                }
-                prev = next;
-            }
-            let core = 1.0 - smoothstep(0.0015, lw, min_dist);
-            let halo = 0.30 * (1.0 - smoothstep(0.005, halo_w, min_dist));
-            coverage = clamp(core + halo, 0.0, 1.0);
-            sample_intensity = clamp(dynamic_floor + hit_amp * 1.65 + u.mid * 0.35 + u.transient * 0.30, 0.0, 1.0);
-        }
         case 5u: {
             let sweep_pos = state.scan_phase;
             let sample_along = sample_wave(0u, seed_uv.y) * influence;
@@ -597,159 +680,6 @@ fn wave_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
             let ribbon = smoothstep(0.042 * thickness_boost, 0.004, dx_wrap) * (0.20 + 0.80 * abs(sample_stereo));
             coverage = clamp(max(core, ribbon), 0.0, 1.0);
             sample_intensity = clamp(dynamic_floor + max(abs(sample_along), abs(sample_stereo)) * 0.75 + u.flux * 0.30 + u.transient * 0.25, 0.0, 1.0);
-        }
-        case 6u: {
-            let epoch = floor(state.reserved0 + 0.5);
-            let audio_bolt = clamp(
-                0.35 + u.bass * 0.45 + u.transient * 0.65 + u.treble * 0.40,
-                0.35,
-                1.85
-            );
-            var trunk_cov = 0.0;
-            var trunk_bright = 0.0;
-
-            // Main trunk: 15 segments each split with a sharp angular midpoint kink
-            // and dynamically varied thickness (pinched thin filaments to hot plasma knots).
-            for (var i: u32 = 0u; i < SHADER_LIGHTNING_POINTS - 1u; i = i + 1u) {
-                let pa = state.lightning_points[i];
-                let pb = state.lightning_points[i + 1u];
-                let a = pa.xy;
-                let b = pb.xy;
-                let seg = b - a;
-                let seg_len = max(length(seg), 1e-4);
-                let perp = vec2<f32>(-seg.y, seg.x) / seg_len;
-
-                let h_kink = lightning_hash(f32(i) * 19.3 + epoch * 7.13) - 0.5;
-                let h_split = 0.36 + 0.28 * lightning_hash(f32(i) * 11.7 + epoch * 3.17);
-                let kink_amp = seg_len * (0.36 + 0.40 * u.treble + 0.28 * u.transient) * h_kink;
-                let mid = mix(a, b, h_split) + perp * kink_amp;
-
-                // Evaluate both jagged sub-segments (a -> mid) and (mid -> b).
-                for (var sub: u32 = 0u; sub < 2u; sub = sub + 1u) {
-                    let s_a = select(mid, a, sub == 0u);
-                    let s_b = select(b, mid, sub == 0u);
-                    let dt_hit = dist_and_t_to_segment(seed_uv, s_a, s_b);
-                    let d = dt_hit.x;
-                    let local_t = dt_hit.y;
-                    let seg_frac = select(
-                        mix(h_split, 1.0, local_t),
-                        mix(0.0, h_split, local_t),
-                        sub == 0u
-                    );
-                    let u_pos = (f32(i) + seg_frac) / f32(SHADER_LIGHTNING_POINTS - 1u);
-                    let env = 0.50 + 0.50 * sin(u_pos * 3.14159265);
-                    let w_var = mix(abs(pa.w), abs(pb.w), seg_frac);
-                    let pinch = 0.55 + 0.72 * lightning_hash(
-                        f32(i) * 29.1 + f32(sub) * 13.3 + floor(local_t * 3.0) * 5.7 + epoch * 13.7
-                    );
-                    let core_r = clamp(
-                        (0.0020 + 0.0042 * env * (0.45 + 0.75 * w_var) * pinch)
-                            * (0.72 + 0.34 * audio_bolt),
-                        0.0019,
-                        0.0080
-                    );
-                    let halo_r = core_r * 2.3 + 0.0032;
-                    let core_hit = 1.0 - smoothstep(core_r * 0.22, core_r, d);
-                    let halo_hit = 0.36 * (1.0 - smoothstep(core_r * 0.75, halo_r, d));
-                    let cov = clamp(core_hit + halo_hit, 0.0, 1.0);
-                    if (cov > trunk_cov) {
-                        trunk_cov = cov;
-                        trunk_bright = mix(pa.z, pb.z, seg_frac);
-                    }
-                }
-            }
-
-            // Jagged multi-segment branches & secondary twigs forking off interior trunk nodes.
-            var branch_cov = 0.0;
-            var branch_bright = 0.0;
-            for (var i: u32 = 2u; i < SHADER_LIGHTNING_POINTS - 2u; i = i + 1u) {
-                let node = state.lightning_points[i];
-                let strength = abs(node.w);
-                let gate = lightning_hash(f32(i) * 37.3 + epoch * 17.9);
-                let active_prob = clamp(
-                    0.34 + strength * 0.34 + u.transient * 0.30 + u.treble * 0.22,
-                    0.28,
-                    0.86
-                );
-                if (gate > active_prob) {
-                    continue;
-                }
-
-                let prev_p = state.lightning_points[i - 1u].xy;
-                let next_p = state.lightning_points[i + 1u].xy;
-                var dir = next_p - prev_p;
-                let dlen = length(dir);
-                dir = select(vec2<f32>(1.0, 0.0), dir / dlen, dlen > 1e-4);
-
-                let side = select(-1.0, 1.0, node.w >= 0.0);
-                let h1 = lightning_hash(f32(i) * 53.1 + epoch * 23.7);
-                let h2 = lightning_hash(f32(i) * 71.9 + epoch * 31.3);
-                let h3 = lightning_hash(f32(i) * 97.7 + epoch * 41.1);
-
-                // Acute forward-outward fork leg 1 (p0 -> p1).
-                let ang1 = side * (0.52 + h1 * 0.64);
-                let len1 = (0.048 + 0.095 * strength) * (0.65 + 0.52 * audio_bolt) * (0.75 + 0.50 * h2);
-                let p0 = node.xy;
-                let dir1 = rotate_vec2(dir, ang1);
-                let p1 = p0 + dir1 * len1;
-
-                // Sharp jagged continuation leg 2 (p1 -> p2).
-                let kink_sign = select(-1.0, 1.0, h3 > 0.5);
-                let dir2 = rotate_vec2(dir1, kink_sign * (0.36 + h2 * 0.48));
-                let len2 = len1 * (0.60 + 0.38 * h1);
-                let p2 = p1 + dir2 * len2;
-
-                let root_r = clamp(
-                    (0.0019 + 0.0026 * strength) * (0.72 + 0.30 * audio_bolt),
-                    0.0017,
-                    0.0048
-                );
-
-                // Leg 1: tapers from root_r to 58% width.
-                let s1 = dist_and_t_to_segment(seed_uv, p0, p1);
-                let r1 = mix(root_r, root_r * 0.58, s1.y);
-                let c1 = (1.0 - smoothstep(r1 * 0.22, r1, s1.x))
-                    + 0.26 * (1.0 - smoothstep(r1 * 0.75, r1 * 2.2 + 0.0020, s1.x));
-                let cov1 = clamp(c1, 0.0, 1.0) * mix(0.88, 0.62, s1.y);
-                if (cov1 > branch_cov) {
-                    branch_cov = cov1;
-                    branch_bright = node.z * mix(0.92, 0.72, s1.y);
-                }
-
-                // Leg 2: tapers to a crisp needle tip.
-                let s2 = dist_and_t_to_segment(seed_uv, p1, p2);
-                let r2 = mix(root_r * 0.58, 0.0013, s2.y);
-                let c2 = (1.0 - smoothstep(r2 * 0.20, r2, s2.x))
-                    + 0.20 * (1.0 - smoothstep(r2 * 0.70, r2 * 2.0 + 0.0014, s2.x));
-                let cov2 = clamp(c2, 0.0, 1.0) * mix(0.64, 0.26, s2.y);
-                if (cov2 > branch_cov) {
-                    branch_cov = cov2;
-                    branch_bright = node.z * mix(0.74, 0.45, s2.y);
-                }
-
-                // Secondary sub-branch twig (p1 -> p3) on energetic forks.
-                if (strength > 0.42) {
-                    let dir3 = rotate_vec2(dir1, -kink_sign * (0.48 + h3 * 0.44));
-                    let p3 = p1 + dir3 * (len1 * (0.42 + 0.28 * h2));
-                    let s3 = dist_and_t_to_segment(seed_uv, p1, p3);
-                    let r3 = mix(root_r * 0.44, 0.0012, s3.y);
-                    let c3 = (1.0 - smoothstep(r3 * 0.20, r3, s3.x))
-                        + 0.18 * (1.0 - smoothstep(r3 * 0.70, r3 * 1.9 + 0.0012, s3.x));
-                    let cov3 = clamp(c3, 0.0, 1.0) * mix(0.52, 0.22, s3.y);
-                    if (cov3 > branch_cov) {
-                        branch_cov = cov3;
-                        branch_bright = node.z * mix(0.68, 0.38, s3.y);
-                    }
-                }
-            }
-
-            coverage = clamp(max(trunk_cov, branch_cov), 0.0, 1.0);
-            let chosen_bright = select(branch_bright, trunk_bright, trunk_cov >= branch_cov);
-            sample_intensity = clamp(
-                chosen_bright * 0.82 + u.transient * 0.46 + u.treble * 0.35,
-                0.0,
-                1.0
-            );
         }
         case 7u: {
             var best = 0.0;
@@ -818,25 +748,6 @@ fn wave_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
             coverage = clamp(max(ring1, ring2), 0.0, 1.0);
             sample_intensity = clamp(dynamic_floor + u.bass * 0.42 + u.mid * 0.35 + u.treble * 0.35 + abs(wave_mod) * 3.5 + u.transient * 0.35, 0.0, 1.0);
         }
-        case 10u: {
-            var best = 0.0;
-            var best_bright = 0.0;
-            for (var i: u32 = 0u; i < SHADER_PYRO_PARTICLES; i = i + 1u) {
-                let pmeta = state.pyro_meta[i];
-                if (pmeta.w < 0.5) { continue; }
-                let part = state.pyro_particles[i];
-                let head = part.xy;
-                let tail = head - part.zw * 0.035;
-                let d = dist_to_segment(seed_uv, head, tail);
-                let spark = smoothstep(pmeta.z * 1.4, pmeta.z * 0.15, d) * pmeta.x;
-                if (spark > best) {
-                    best = spark;
-                    best_bright = pmeta.y * (0.35 + 0.65 * pmeta.x);
-                }
-            }
-            coverage = clamp(best, 0.0, 1.0);
-            sample_intensity = clamp(best_bright + u.transient * 0.25, 0.0, 1.0);
-        }
         case 11u: {
             let r = length(c);
             let theta = atan2(c.y, c.x);
@@ -879,25 +790,376 @@ fn wave_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    let table_mapped = lookup_table(sample_intensity);
-    let seed = coverage * table_mapped;
+    wave_commit(p, centered, amplitude, coverage, sample_intensity);
+}
 
-    let silence = max(amplitude, max(u.peak, u.transient));
-    let baseline = smoothstep(0.06, 0.0, silence) *
-        smoothstep(0.014, 0.0, abs(length(centered) - 0.16 - 0.012 * sin(u.sim_time * 0.04))) * 0.08;
+// Wave seeding for effects that scan many primitives per pixel (Lissajous, Lightning, Pyro).
+// Each 8x8 workgroup builds the frame's primitive geometry once in workgroup memory and
+// flags only primitives that can reach the tile. Kept separate from `wave_kernel` so the
+// cheap effects carry no barriers or workgroup memory.
+@compute @workgroup_size(8, 8, 1)
+fn wave_tiled_kernel(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let dims = textureDimensions(output_scalar_tex);
+    // No early return: workgroup barriers below need every invocation of the tile, so
+    // out-of-range invocations only skip the final store.
+    let in_bounds = gid.x < dims.x && gid.y < dims.y;
+    let w = wave_context(gid.xy, dims);
+    let p = w.p;
+    let center = w.center;
+    let cs = w.cs;
+    let sn = w.sn;
+    let centered = w.centered;
+    let c = w.c;
+    let seed_uv = w.seed_uv;
+    let influence = w.influence;
+    let left = w.left;
+    let right = w.right;
+    let wave_mag = w.wave_mag;
+    let audio_energy = w.audio_energy;
+    let dynamic_floor = w.dynamic_floor;
+    let thickness_boost = w.thickness_boost;
+    let amplitude = w.amplitude;
 
-    let retained = textureLoad(input_tex, p, 0).r;
-    let gain = 0.35 + u.intensity * 1.15;
-    let overwrite = (u.render_flags & SHADER_FLAG_OVERWRITE_SEED) != 0u;
-    var value = 0.0;
-    if (overwrite) {
-        let target_val = clamp(table_mapped * gain, 0.0, 1.0);
-        let carved = mix(retained, target_val, clamp(coverage, 0.0, 1.0));
-        value = clamp(max(carved, baseline * gain), 0.0, 1.0);
-    } else {
-        value = clamp(max(retained, (seed + baseline) * gain), 0.0, 1.0);
+    var coverage = 0.0;
+    var sample_intensity = amplitude;
+
+    switch (u.wave_id) {
+        case 4u: {
+            var min_dist = 10.0;
+            var hit_amp = 0.0;
+            let scale = (0.36 + u.bass * 0.14) * influence;
+            let lw = 0.011 * thickness_boost;
+            let halo_w = lw * 2.3;
+            let pad = vec2<f32>(halo_w);
+
+            // Smooth all 320 points once per workgroup.
+            for (var i: u32 = lid; i < SHADER_WAVEFORM_SAMPLES; i = i + 64u) {
+                liss_points[i] = sample_lissajous_point(i, scale);
+            }
+            if (lid < WAVE_MASK_WORDS) {
+                atomicStore(&wave_mask[lid], 0u);
+            }
+            workgroupBarrier();
+
+            // Flag segments whose padded bounds can reach any pixel of this tile. A pixel
+            // outside a segment's padded bounds never updates `min_dist`, so skipping the
+            // unflagged segments is exact.
+            let tb = wave_tile_bounds(wid.xy, dims, center, cs, sn, u.symmetry);
+            for (var s: u32 = lid + 1u; s < SHADER_WAVEFORM_SAMPLES; s = s + 64u) {
+                let a = liss_points[s - 1u];
+                let b = liss_points[s];
+                let lo = min(a, b) - pad;
+                let hi = max(a, b) + pad;
+                if (hi.x >= tb.x && lo.x <= tb.z && hi.y >= tb.y && lo.y <= tb.w) {
+                    atomicOr(&wave_mask[s >> 5u], 1u << (s & 31u));
+                }
+            }
+            workgroupBarrier();
+
+            // Visit flagged segments in ascending order (same order as the full scan).
+            for (var w: u32 = 0u; w < WAVE_MASK_WORDS; w = w + 1u) {
+                var bits = atomicLoad(&wave_mask[w]);
+                while (bits != 0u) {
+                    let i = w * 32u + firstTrailingBit(bits);
+                    bits = bits & (bits - 1u);
+                    let prev = liss_points[i - 1u];
+                    let next = liss_points[i];
+                    let lo = min(prev, next) - pad;
+                    let hi = max(prev, next) + pad;
+                    if (c.x >= lo.x && c.x <= hi.x && c.y >= lo.y && c.y <= hi.y) {
+                        let d = dist_to_segment(c, prev, next);
+                        if (d < min_dist) {
+                            min_dist = d;
+                            hit_amp = length(prev + next) * 0.5;
+                        }
+                    }
+                }
+            }
+            let core = 1.0 - smoothstep(0.0015, lw, min_dist);
+            let halo = 0.30 * (1.0 - smoothstep(0.005, halo_w, min_dist));
+            coverage = clamp(core + halo, 0.0, 1.0);
+            sample_intensity = clamp(dynamic_floor + hit_amp * 1.65 + u.mid * 0.35 + u.transient * 0.30, 0.0, 1.0);
+        }
+        case 6u: {
+            let epoch = floor(state.reserved0 + 0.5);
+            let audio_bolt = clamp(
+                0.35 + u.bass * 0.45 + u.transient * 0.65 + u.treble * 0.40,
+                0.35,
+                1.85
+            );
+
+            // Phase 1 (once per tile): kinked trunk midpoints and branch fork geometry depend
+            // only on uniforms and wave state, not on the pixel.
+            //   wave_scratch[i]          = (mid.xy, h_split, _)           trunk segment i
+            //   wave_scratch[16 + 2i]    = (p1.xy, p2.xy)                 branch at node i
+            //   wave_scratch[17 + 2i]    = (p3.xy, root_r, flag)          flag: 0 off, 1 on, 2 on + twig
+            if (lid < SHADER_LIGHTNING_POINTS - 1u) {
+                let i = lid;
+                let a = state.lightning_points[i].xy;
+                let b = state.lightning_points[i + 1u].xy;
+                let seg = b - a;
+                let seg_len = max(length(seg), 1e-4);
+                let perp = vec2<f32>(-seg.y, seg.x) / seg_len;
+                let h_kink = lightning_hash(f32(i) * 19.3 + epoch * 7.13) - 0.5;
+                let h_split = 0.36 + 0.28 * lightning_hash(f32(i) * 11.7 + epoch * 3.17);
+                let kink_amp = seg_len * (0.36 + 0.40 * u.treble + 0.28 * u.transient) * h_kink;
+                let mid = mix(a, b, h_split) + perp * kink_amp;
+                wave_scratch[i] = vec4<f32>(mid, h_split, 0.0);
+            } else if (lid >= 18u && lid < 16u + SHADER_LIGHTNING_POINTS - 2u) {
+                let i = lid - 16u;
+                let node = state.lightning_points[i];
+                let strength = abs(node.w);
+                let gate = lightning_hash(f32(i) * 37.3 + epoch * 17.9);
+                let active_prob = clamp(
+                    0.34 + strength * 0.34 + u.transient * 0.30 + u.treble * 0.22,
+                    0.28,
+                    0.86
+                );
+                if (gate > active_prob) {
+                    wave_scratch[16u + 2u * i] = vec4<f32>(0.0);
+                    wave_scratch[17u + 2u * i] = vec4<f32>(0.0);
+                } else {
+                    let prev_p = state.lightning_points[i - 1u].xy;
+                    let next_p = state.lightning_points[i + 1u].xy;
+                    var dir = next_p - prev_p;
+                    let dlen = length(dir);
+                    dir = select(vec2<f32>(1.0, 0.0), dir / dlen, dlen > 1e-4);
+
+                    let side = select(-1.0, 1.0, node.w >= 0.0);
+                    let h1 = lightning_hash(f32(i) * 53.1 + epoch * 23.7);
+                    let h2 = lightning_hash(f32(i) * 71.9 + epoch * 31.3);
+                    let h3 = lightning_hash(f32(i) * 97.7 + epoch * 41.1);
+
+                    // Acute forward-outward fork leg 1 (p0 -> p1).
+                    let ang1 = side * (0.52 + h1 * 0.64);
+                    let len1 = (0.048 + 0.095 * strength) * (0.65 + 0.52 * audio_bolt) * (0.75 + 0.50 * h2);
+                    let p0 = node.xy;
+                    let dir1 = rotate_vec2(dir, ang1);
+                    let p1 = p0 + dir1 * len1;
+
+                    // Sharp jagged continuation leg 2 (p1 -> p2).
+                    let kink_sign = select(-1.0, 1.0, h3 > 0.5);
+                    let dir2 = rotate_vec2(dir1, kink_sign * (0.36 + h2 * 0.48));
+                    let len2 = len1 * (0.60 + 0.38 * h1);
+                    let p2 = p1 + dir2 * len2;
+
+                    let root_r = clamp(
+                        (0.0019 + 0.0026 * strength) * (0.72 + 0.30 * audio_bolt),
+                        0.0017,
+                        0.0048
+                    );
+
+                    // Secondary sub-branch twig (p1 -> p3) on energetic forks.
+                    var p3 = p1;
+                    var flag = 1.0;
+                    if (strength > 0.42) {
+                        let dir3 = rotate_vec2(dir1, -kink_sign * (0.48 + h3 * 0.44));
+                        p3 = p1 + dir3 * (len1 * (0.42 + 0.28 * h2));
+                        flag = 2.0;
+                    }
+                    wave_scratch[16u + 2u * i] = vec4<f32>(p1, p2);
+                    wave_scratch[17u + 2u * i] = vec4<f32>(p3, root_r, flag);
+                }
+            }
+            if (lid < WAVE_MASK_WORDS) {
+                atomicStore(&wave_mask[lid], 0u);
+            }
+            workgroupBarrier();
+
+            // Phase 2: flag trunk sub-segments (word 0, bit 2i+sub) and branches (word 1, bit i)
+            // that can reach this tile. Beyond their reach coverage is exactly 0 and never wins.
+            let tb = wave_tile_bounds(wid.xy, dims, center, cs, sn, u.symmetry) + vec4<f32>(0.5);
+            if (lid < 2u * (SHADER_LIGHTNING_POINTS - 1u)) {
+                let i = lid >> 1u;
+                let sub = lid & 1u;
+                let mid = wave_scratch[i].xy;
+                let s_a = select(mid, state.lightning_points[i].xy, sub == 0u);
+                let s_b = select(state.lightning_points[i + 1u].xy, mid, sub == 0u);
+                let reach = vec2<f32>(LIGHTNING_TRUNK_REACH);
+                if (box_touches_tile(min(s_a, s_b) - reach, max(s_a, s_b) + reach, tb)) {
+                    atomicOr(&wave_mask[0], 1u << lid);
+                }
+            } else if (lid >= 34u && lid < 32u + SHADER_LIGHTNING_POINTS - 2u) {
+                let i = lid - 32u;
+                let g1 = wave_scratch[16u + 2u * i];
+                let g2 = wave_scratch[17u + 2u * i];
+                if (g2.w > 0.5) {
+                    let p0 = state.lightning_points[i].xy;
+                    var lo = min(min(p0, g1.xy), g1.zw);
+                    var hi = max(max(p0, g1.xy), g1.zw);
+                    if (g2.w > 1.5) {
+                        lo = min(lo, g2.xy);
+                        hi = max(hi, g2.xy);
+                    }
+                    let reach = vec2<f32>(LIGHTNING_BRANCH_REACH);
+                    if (box_touches_tile(lo - reach, hi + reach, tb)) {
+                        atomicOr(&wave_mask[1], 1u << i);
+                    }
+                }
+            }
+            workgroupBarrier();
+
+            var trunk_cov = 0.0;
+            var trunk_bright = 0.0;
+
+            // Main trunk: 15 segments each split with a sharp angular midpoint kink
+            // and dynamically varied thickness (pinched thin filaments to hot plasma knots).
+            // Flagged sub-segments are visited in the original (segment, sub) order.
+            var trunk_bits = atomicLoad(&wave_mask[0]);
+            while (trunk_bits != 0u) {
+                let bit = firstTrailingBit(trunk_bits);
+                trunk_bits = trunk_bits & (trunk_bits - 1u);
+                let i = bit >> 1u;
+                let sub = bit & 1u;
+                let pa = state.lightning_points[i];
+                let pb = state.lightning_points[i + 1u];
+                let kink = wave_scratch[i];
+                let mid = kink.xy;
+                let h_split = kink.z;
+                let s_a = select(mid, pa.xy, sub == 0u);
+                let s_b = select(pb.xy, mid, sub == 0u);
+                let dt_hit = dist_and_t_to_segment(seed_uv, s_a, s_b);
+                let d = dt_hit.x;
+                let local_t = dt_hit.y;
+                let seg_frac = select(
+                    mix(h_split, 1.0, local_t),
+                    mix(0.0, h_split, local_t),
+                    sub == 0u
+                );
+                let u_pos = (f32(i) + seg_frac) / f32(SHADER_LIGHTNING_POINTS - 1u);
+                let env = 0.50 + 0.50 * sin(u_pos * 3.14159265);
+                let w_var = mix(abs(pa.w), abs(pb.w), seg_frac);
+                let pinch = 0.55 + 0.72 * lightning_hash(
+                    f32(i) * 29.1 + f32(sub) * 13.3 + floor(local_t * 3.0) * 5.7 + epoch * 13.7
+                );
+                let core_r = clamp(
+                    (0.0020 + 0.0042 * env * (0.45 + 0.75 * w_var) * pinch)
+                        * (0.72 + 0.34 * audio_bolt),
+                    0.0019,
+                    0.0080
+                );
+                let halo_r = core_r * 2.3 + 0.0032;
+                let core_hit = 1.0 - smoothstep(core_r * 0.22, core_r, d);
+                let halo_hit = 0.36 * (1.0 - smoothstep(core_r * 0.75, halo_r, d));
+                let cov = clamp(core_hit + halo_hit, 0.0, 1.0);
+                if (cov > trunk_cov) {
+                    trunk_cov = cov;
+                    trunk_bright = mix(pa.z, pb.z, seg_frac);
+                }
+            }
+
+            // Jagged multi-segment branches & secondary twigs forking off interior trunk nodes.
+            var branch_cov = 0.0;
+            var branch_bright = 0.0;
+            var branch_bits = atomicLoad(&wave_mask[1]);
+            while (branch_bits != 0u) {
+                let i = firstTrailingBit(branch_bits);
+                branch_bits = branch_bits & (branch_bits - 1u);
+                let node = state.lightning_points[i];
+                let g1 = wave_scratch[16u + 2u * i];
+                let g2 = wave_scratch[17u + 2u * i];
+                let p0 = node.xy;
+                let p1 = g1.xy;
+                let p2 = g1.zw;
+                let root_r = g2.z;
+
+                // Leg 1: tapers from root_r to 58% width.
+                let s1 = dist_and_t_to_segment(seed_uv, p0, p1);
+                let r1 = mix(root_r, root_r * 0.58, s1.y);
+                let c1 = (1.0 - smoothstep(r1 * 0.22, r1, s1.x))
+                    + 0.26 * (1.0 - smoothstep(r1 * 0.75, r1 * 2.2 + 0.0020, s1.x));
+                let cov1 = clamp(c1, 0.0, 1.0) * mix(0.88, 0.62, s1.y);
+                if (cov1 > branch_cov) {
+                    branch_cov = cov1;
+                    branch_bright = node.z * mix(0.92, 0.72, s1.y);
+                }
+
+                // Leg 2: tapers to a crisp needle tip.
+                let s2 = dist_and_t_to_segment(seed_uv, p1, p2);
+                let r2 = mix(root_r * 0.58, 0.0013, s2.y);
+                let c2 = (1.0 - smoothstep(r2 * 0.20, r2, s2.x))
+                    + 0.20 * (1.0 - smoothstep(r2 * 0.70, r2 * 2.0 + 0.0014, s2.x));
+                let cov2 = clamp(c2, 0.0, 1.0) * mix(0.64, 0.26, s2.y);
+                if (cov2 > branch_cov) {
+                    branch_cov = cov2;
+                    branch_bright = node.z * mix(0.74, 0.45, s2.y);
+                }
+
+                // Secondary sub-branch twig (p1 -> p3) on energetic forks.
+                if (g2.w > 1.5) {
+                    let p3 = g2.xy;
+                    let s3 = dist_and_t_to_segment(seed_uv, p1, p3);
+                    let r3 = mix(root_r * 0.44, 0.0012, s3.y);
+                    let c3 = (1.0 - smoothstep(r3 * 0.20, r3, s3.x))
+                        + 0.18 * (1.0 - smoothstep(r3 * 0.70, r3 * 1.9 + 0.0012, s3.x));
+                    let cov3 = clamp(c3, 0.0, 1.0) * mix(0.52, 0.22, s3.y);
+                    if (cov3 > branch_cov) {
+                        branch_cov = cov3;
+                        branch_bright = node.z * mix(0.68, 0.38, s3.y);
+                    }
+                }
+            }
+
+            coverage = clamp(max(trunk_cov, branch_cov), 0.0, 1.0);
+            let chosen_bright = select(branch_bright, trunk_bright, trunk_cov >= branch_cov);
+            sample_intensity = clamp(
+                chosen_bright * 0.82 + u.transient * 0.46 + u.treble * 0.35,
+                0.0,
+                1.0
+            );
+        }
+        case 10u: {
+            if (lid < WAVE_MASK_WORDS) {
+                atomicStore(&wave_mask[lid], 0u);
+            }
+            workgroupBarrier();
+            // Flag live sparks whose streak can reach this tile: beyond `pmeta.z * 1.4` the
+            // spark term is exactly 0 and never beats `best`.
+            if (lid < SHADER_PYRO_PARTICLES) {
+                let pmeta = state.pyro_meta[lid];
+                if (pmeta.w >= 0.5) {
+                    let part = state.pyro_particles[lid];
+                    let head = part.xy;
+                    let tail = head - part.zw * 0.035;
+                    let tb = wave_tile_bounds(wid.xy, dims, center, cs, sn, u.symmetry) + vec4<f32>(0.5);
+                    let reach = vec2<f32>(pmeta.z * 1.4 + 1e-4);
+                    if (pmeta.z <= 0.0 || box_touches_tile(min(head, tail) - reach, max(head, tail) + reach, tb)) {
+                        atomicOr(&wave_mask[0], 1u << lid);
+                    }
+                }
+            }
+            workgroupBarrier();
+
+            var best = 0.0;
+            var best_bright = 0.0;
+            var spark_bits = atomicLoad(&wave_mask[0]);
+            while (spark_bits != 0u) {
+                let i = firstTrailingBit(spark_bits);
+                spark_bits = spark_bits & (spark_bits - 1u);
+                let pmeta = state.pyro_meta[i];
+                let part = state.pyro_particles[i];
+                let head = part.xy;
+                let tail = head - part.zw * 0.035;
+                let d = dist_to_segment(seed_uv, head, tail);
+                let spark = smoothstep(pmeta.z * 1.4, pmeta.z * 0.15, d) * pmeta.x;
+                if (spark > best) {
+                    best = spark;
+                    best_bright = pmeta.y * (0.35 + 0.65 * pmeta.x);
+                }
+            }
+            coverage = clamp(best, 0.0, 1.0);
+            sample_intensity = clamp(best_bright + u.transient * 0.25, 0.0, 1.0);
+        }
+        default: {}
     }
-    textureStore(output_scalar_tex, p, vec4<f32>(value, 0.0, 0.0, 1.0));
+
+    if (in_bounds) {
+        wave_commit(p, centered, amplitude, coverage, sample_intensity);
+    }
 }
 
 fn linear_from_srgb(srgb: vec3<f32>) -> vec3<f32> {

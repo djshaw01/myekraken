@@ -6,8 +6,8 @@ use myekraken_audio::{
 use myekraken_core::{
     AudioAnalyzer, AudioAnalyzerMetrics, AudioFeatureFrame, AutomaticSelectionController,
     ColorTable, DisplayTransform, FeedbackEffect, Palette, PresetField, PresetRandomizer,
-    PresetStore, RealtimeAudioHub, SplitMix64, TranslationMap, VisualParameters, VisualPreset,
-    WaveEffect,
+    PresetStore, RealtimeAudioHub, RenderConfiguration, SplitMix64, TranslationMap,
+    VisualParameters, VisualPreset, WaveEffect,
 };
 use myekraken_render::{RendererMetrics, WgpuVisualizerRenderer};
 use std::sync::Arc;
@@ -91,6 +91,9 @@ struct MyeKrakenApp {
     analyzer_metrics: AudioAnalyzerMetrics,
     renderer_metrics: RendererMetrics,
     toast_msg: Option<(String, Instant)>,
+    /// Render configuration derived from `selected_preset`; rebuilt only when the preset
+    /// changes instead of regenerating the 256-entry palette and table every frame.
+    cached_render_config: Option<(VisualPreset, RenderConfiguration)>,
 }
 
 impl MyeKrakenApp {
@@ -164,11 +167,31 @@ impl MyeKrakenApp {
             analyzer_metrics: AudioAnalyzerMetrics::default(),
             renderer_metrics: RendererMetrics::default(),
             toast_msg: None,
+            cached_render_config: None,
         };
         if app.selected_source.is_some() {
             app.start_selected_source();
         }
         app
+    }
+
+    fn render_configuration_for<'a>(
+        cache: &'a mut Option<(VisualPreset, RenderConfiguration)>,
+        selected_preset: &VisualPreset,
+    ) -> &'a RenderConfiguration {
+        if let Some((preset, _)) = cache.as_ref() {
+            if preset != selected_preset {
+                *cache = None;
+            }
+        }
+        &cache
+            .get_or_insert_with(|| {
+                (
+                    selected_preset.clone(),
+                    selected_preset.render_configuration(),
+                )
+            })
+            .1
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
@@ -1267,7 +1290,10 @@ impl eframe::App for MyeKrakenApp {
             if let Some(render_state) = frame.wgpu_render_state() {
                 let features = self.analyzer.snapshots.copy();
                 let waveform = self.audio_hub.waveforms.copy();
-                let config = self.selected_preset.render_configuration();
+                let config = Self::render_configuration_for(
+                    &mut self.cached_render_config,
+                    &self.selected_preset,
+                );
 
                 let resized = self.visualizer.ensure_size(
                     &render_state.device,
@@ -1279,7 +1305,7 @@ impl eframe::App for MyeKrakenApp {
                 let recreated = self.visualizer.render_frame(
                     &render_state.device,
                     &render_state.queue,
-                    &config,
+                    config,
                     &features,
                     &waveform,
                     dt,

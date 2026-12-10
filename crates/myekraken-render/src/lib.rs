@@ -1,9 +1,38 @@
 use myekraken_core::{
     AudioFeatureFrame, RenderConfiguration, ShaderRenderUniforms, ShaderWaveState,
-    ShaderWaveformBuffer, StereoWaveformFrame, TranslationMap, WaveSimulationState,
+    ShaderWaveformBuffer, StereoWaveformFrame, TranslationMap, WaveEffect, WaveSimulationState,
 };
 
 pub const VISUALIZER_WGSL: &str = include_str!("visualizer.wgsl");
+
+/// Pixel budget for the non-retro simulation field (2560x1600, so the default 1280x800
+/// window on a 2x Retina display stays native). Every effect samples the field in UV space
+/// against the fixed 320x200 virtual grid and `present_kernel` upsamples it with the linear
+/// sampler, so very large drawables (4K/5K/6K full screen) simulate at a capped resolution
+/// instead of running three full-screen compute passes on up to ~20 M texels per frame.
+pub const MAX_SIMULATION_PIXELS: u64 = 2560 * 1600;
+
+/// Whether a wave effect (by shader id) seeds in `wave_tiled_kernel`. Lissajous, Lightning
+/// and Pyro scan many primitives per pixel, so they cull primitives per 8x8 tile in
+/// workgroup memory; every other effect uses the barrier-free `wave_kernel`.
+pub fn wave_uses_tiled_kernel(wave_shader_id: u32) -> bool {
+    [
+        WaveEffect::Lissajous,
+        WaveEffect::Lightning,
+        WaveEffect::Pyro,
+    ]
+    .iter()
+    .any(|w| w.shader_id() == wave_shader_id)
+}
+
+/// WGSL entry point that seeds a wave effect (by shader id).
+pub fn wave_entry_point(wave_shader_id: u32) -> &'static str {
+    if wave_uses_tiled_kernel(wave_shader_id) {
+        "wave_tiled_kernel"
+    } else {
+        "wave_kernel"
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RendererMetrics {
@@ -29,6 +58,7 @@ pub struct WgpuVisualizerRenderer {
     translate_pipeline: wgpu::ComputePipeline,
     feedback_pipeline: wgpu::ComputePipeline,
     wave_pipeline: wgpu::ComputePipeline,
+    wave_tiled_pipeline: wgpu::ComputePipeline,
     present_pipeline: wgpu::ComputePipeline,
 
     common_bgl: wgpu::BindGroupLayout,
@@ -61,6 +91,9 @@ pub struct WgpuVisualizerRenderer {
     waveform_peak_envelope: f32,
     wave_sim: WaveSimulationState,
     metrics: RendererMetrics,
+    /// Last palette / intensity table written to the GPU; re-uploaded only on change.
+    uploaded_palette: Option<[[f32; 4]; 256]>,
+    uploaded_table: Option<[f32; 256]>,
 }
 
 impl WgpuVisualizerRenderer {
@@ -68,7 +101,14 @@ impl WgpuVisualizerRenderer {
         let w = width.max(1);
         let h = height.max(1);
         if !retro_grid {
-            return (w, h);
+            let pixels = (w as u64) * (h as u64);
+            if pixels <= MAX_SIMULATION_PIXELS {
+                return (w, h);
+            }
+            let scale = ((MAX_SIMULATION_PIXELS as f64) / (pixels as f64)).sqrt();
+            let sim_w = ((w as f64) * scale).floor().max(1.0) as u32;
+            let sim_h = ((h as f64) * scale).floor().max(1.0) as u32;
+            return (sim_w, sim_h);
         }
         let aspect = (h as f64) / (w as f64);
         let sim_w = 400u32;
@@ -214,6 +254,7 @@ impl WgpuVisualizerRenderer {
         let translate_pipeline = make_pipeline(device, &shader, &scalar_layout, "translate_kernel");
         let feedback_pipeline = make_pipeline(device, &shader, &scalar_layout, "feedback_kernel");
         let wave_pipeline = make_pipeline(device, &shader, &wave_layout, "wave_kernel");
+        let wave_tiled_pipeline = make_pipeline(device, &shader, &wave_layout, "wave_tiled_kernel");
         let present_pipeline = make_pipeline(device, &shader, &present_layout, "present_kernel");
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -303,6 +344,7 @@ impl WgpuVisualizerRenderer {
             translate_pipeline,
             feedback_pipeline,
             wave_pipeline,
+            wave_tiled_pipeline,
             present_pipeline,
             common_bgl,
             scalar_io_bgl,
@@ -336,6 +378,8 @@ impl WgpuVisualizerRenderer {
                 sim_height: sim_size.1,
                 ..Default::default()
             },
+            uploaded_palette: None,
+            uploaded_table: None,
         };
         renderer.clear_sim_textures(queue);
         renderer
@@ -480,19 +524,24 @@ impl WgpuVisualizerRenderer {
             0,
             bytemuck::bytes_of(&normalized_wave.buffer),
         );
-        queue.write_buffer(
-            &self.table_buf,
-            0,
-            bytemuck::cast_slice(&config.intensity_table_values),
-        );
+        if self.uploaded_table.as_ref() != Some(&config.intensity_table_values) {
+            queue.write_buffer(
+                &self.table_buf,
+                0,
+                bytemuck::cast_slice(&config.intensity_table_values),
+            );
+            self.uploaded_table = Some(config.intensity_table_values);
+        }
         let wave_state = self.wave_sim.shader_state();
         queue.write_buffer(&self.wave_state_buf, 0, bytemuck::bytes_of(&wave_state));
-        let palette_rgba: [[f32; 4]; 256] =
-            std::array::from_fn(|i| {
-                let s = config.palette_stops[i];
-                [s.red, s.green, s.blue, s.alpha]
-            });
-        queue.write_buffer(&self.palette_buf, 0, bytemuck::cast_slice(&palette_rgba));
+        let palette_rgba: [[f32; 4]; 256] = std::array::from_fn(|i| {
+            let s = config.palette_stops[i];
+            [s.red, s.green, s.blue, s.alpha]
+        });
+        if self.uploaded_palette.as_ref() != Some(&palette_rgba) {
+            queue.write_buffer(&self.palette_buf, 0, bytemuck::cast_slice(&palette_rgba));
+            self.uploaded_palette = Some(palette_rgba);
+        }
 
         let retained_in = self.retained_index;
         let retained_out = self.retained_index ^ 1;
@@ -528,9 +577,14 @@ impl WgpuVisualizerRenderer {
             );
         }
 
+        let wave_pipeline = if wave_uses_tiled_kernel(config.wave_effect.shader_id()) {
+            &self.wave_tiled_pipeline
+        } else {
+            &self.wave_pipeline
+        };
         dispatch_2d(
             &mut encoder,
-            &self.wave_pipeline,
+            wave_pipeline,
             &[
                 &self.common_bg,
                 &self.sim_bgs.from_scratch[retained_out],

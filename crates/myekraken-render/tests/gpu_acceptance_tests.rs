@@ -368,7 +368,14 @@ impl GpuHarness {
     }
 
     fn common_bg(&self, u: &ShaderRenderUniforms) -> wgpu::BindGroup {
-        let u_buf = self.make_buf(wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(u));
+        let derived = u.with_derived();
+        let u_buf = self.make_buf(wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&derived));
+        let field_sampler = if (derived.render_flags & myekraken_core::SHADER_FLAG_RETRO_GRID) != 0
+        {
+            &self.nearest_sampler
+        } else {
+            &self.linear_sampler
+        };
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.common_bgl,
@@ -379,7 +386,7 @@ impl GpuHarness {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                    resource: wgpu::BindingResource::Sampler(field_sampler),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -450,9 +457,15 @@ impl GpuHarness {
                 },
             ],
         });
+        let derived = u.with_derived();
+        let mut precomp_state = *state;
+        precomp_state.populate_precomp(wf, &derived);
         let wf_b = self.make_buf(wgpu::BufferUsages::STORAGE, bytemuck::bytes_of(wf));
         let tb_b = self.make_buf(wgpu::BufferUsages::STORAGE, bytemuck::cast_slice(table));
-        let st_b = self.make_buf(wgpu::BufferUsages::STORAGE, bytemuck::bytes_of(state));
+        let st_b = self.make_buf(
+            wgpu::BufferUsages::STORAGE,
+            bytemuck::bytes_of(&precomp_state),
+        );
         let extra = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.wave_extra_bgl,

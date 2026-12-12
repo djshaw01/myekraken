@@ -179,3 +179,10 @@ MyeKraken supports audio capture from the **Audio Source** panel in the inspecto
 - [SPEC-PORTING.md](SPEC-PORTING.md) — Cross-platform Rust/`wgpu` porting architecture, OS audio mapping, and macOS ScreenCaptureKit Swift FFI bridge spec
 - [cthugha-clean-room-review.md](cthugha-clean-room-review.md) — Clean-room behavioral specification
 - [myekraken-conceptualization.md](myekraken-conceptualization.md) — Original product conceptualization
+
+---
+
+## License
+
+MyeKraken is licensed under the [MIT License](LICENSE).
+

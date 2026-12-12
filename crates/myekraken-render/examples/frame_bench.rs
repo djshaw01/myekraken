@@ -28,12 +28,23 @@ fn main() {
     }))
     .expect("GPU adapter required");
     let info = adapter.get_info();
-    let (device, queue) =
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default(), None))
-            .expect("device");
+    let use_r16f = WgpuVisualizerRenderer::adapter_supports_r16f_storage(&adapter);
+    let required_features = if use_r16f {
+        wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+    } else {
+        wgpu::Features::empty()
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            required_features,
+            ..Default::default()
+        },
+        None,
+    ))
+    .expect("device");
 
     println!(
-        "adapter: {} ({:?}, {:?}) drawable {width}x{height}, {frames} frames/case",
+        "adapter: {} ({:?}, {:?}) drawable {width}x{height}, {frames} frames/case, r16f_sim={use_r16f}",
         info.name, info.device_type, info.backend
     );
 

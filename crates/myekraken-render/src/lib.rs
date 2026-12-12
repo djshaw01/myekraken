@@ -1,6 +1,7 @@
 use myekraken_core::{
-    AudioFeatureFrame, RenderConfiguration, ShaderRenderUniforms, ShaderWaveState,
-    ShaderWaveformBuffer, StereoWaveformFrame, TranslationMap, WaveEffect, WaveSimulationState,
+    AudioFeatureFrame, RenderConfiguration, SHADER_FLAG_PALETTE_BAKED, ShaderRenderUniforms,
+    ShaderWaveState, ShaderWaveformBuffer, StereoWaveformFrame, TranslationMap, WaveEffect,
+    WaveSimulationState,
 };
 
 pub const VISUALIZER_WGSL: &str = include_str!("visualizer.wgsl");
@@ -9,7 +10,7 @@ pub const VISUALIZER_WGSL: &str = include_str!("visualizer.wgsl");
 /// window on a 2x Retina display stays native). Every effect samples the field in UV space
 /// against the fixed 320x200 virtual grid and `present_kernel` upsamples it with the linear
 /// sampler, so very large drawables (4K/5K/6K full screen) simulate at a capped resolution
-/// instead of running three full-screen compute passes on up to ~20 M texels per frame.
+/// instead of running compute passes on up to ~20 M texels per frame.
 pub const MAX_SIMULATION_PIXELS: u64 = 2560 * 1600;
 
 /// Whether a wave effect (by shader id) seeds in `wave_tiled_kernel`. Lissajous, Lightning
@@ -46,19 +47,18 @@ pub struct RendererMetrics {
 }
 
 struct SimBindGroups {
-    /// Indexed by `retained_in`: `[0 -> 1, 1 -> 0]`.
-    translate: [wgpu::BindGroup; 2],
-    /// Indexed by source texture: `[0 -> scratch(2), 1 -> scratch(2)]`.
+    /// Direct ping-pong `[0 -> 1, 1 -> 0]` (used by fused feedback+wave when `TranslationMap::None`).
+    ping_pong: [wgpu::BindGroup; 2],
+    /// Indexed by source texture: `[0 -> scratch(2), 1 -> scratch(2)]` (used by translate pass).
     to_scratch: [wgpu::BindGroup; 2],
-    /// Indexed by `retained_out`: `[scratch(2) -> 0, scratch(2) -> 1]`.
+    /// Indexed by `retained_out`: `[scratch(2) -> 0, scratch(2) -> 1]` (used by fused pass after translate).
     from_scratch: [wgpu::BindGroup; 2],
 }
 
 pub struct WgpuVisualizerRenderer {
     translate_pipeline: wgpu::ComputePipeline,
-    feedback_pipeline: wgpu::ComputePipeline,
-    wave_pipeline: wgpu::ComputePipeline,
-    wave_tiled_pipeline: wgpu::ComputePipeline,
+    wave_fused_pipeline: wgpu::ComputePipeline,
+    wave_tiled_fused_pipeline: wgpu::ComputePipeline,
     present_pipeline: wgpu::ComputePipeline,
 
     common_bgl: wgpu::BindGroupLayout,
@@ -66,7 +66,8 @@ pub struct WgpuVisualizerRenderer {
     wave_extra_bgl: wgpu::BindGroupLayout,
     present_io_bgl: wgpu::BindGroupLayout,
 
-    common_bg: wgpu::BindGroup,
+    /// `[0]` binds `linear_sampler` to `field_sampler` (smooth); `[1]` binds `nearest_sampler` (retro).
+    common_bgs: [wgpu::BindGroup; 2],
     wave_extra_bg: wgpu::BindGroup,
 
     uniform_buf: wgpu::Buffer,
@@ -75,6 +76,7 @@ pub struct WgpuVisualizerRenderer {
     wave_state_buf: wgpu::Buffer,
     palette_buf: wgpu::Buffer,
 
+    sim_format: wgpu::TextureFormat,
     sim_textures: [wgpu::Texture; 3],
     sim_views: [wgpu::TextureView; 3],
     sim_bgs: SimBindGroups,
@@ -91,12 +93,31 @@ pub struct WgpuVisualizerRenderer {
     waveform_peak_envelope: f32,
     wave_sim: WaveSimulationState,
     metrics: RendererMetrics,
-    /// Last palette / intensity table written to the GPU; re-uploaded only on change.
-    uploaded_palette: Option<[[f32; 4]; 256]>,
+    /// Last CPU-baked linear palette (and gamma bits) written to GPU; re-uploaded only on change.
+    uploaded_palette_key: Option<([[f32; 4]; 256], u32)>,
     uploaded_table: Option<[f32; 256]>,
 }
 
 impl WgpuVisualizerRenderer {
+    /// Checks whether `adapter` supports 16-bit single-channel `R16Float` storage + filterable
+    /// textures (4x less simulation DRAM bandwidth than `Rgba16Float`).
+    pub fn adapter_supports_r16f_storage(adapter: &wgpu::Adapter) -> bool {
+        if !adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+        {
+            return false;
+        }
+        let feats = adapter.get_texture_format_features(wgpu::TextureFormat::R16Float);
+        feats.allowed_usages.contains(
+            wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
+        ) && feats
+            .flags
+            .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
+    }
+
     pub fn simulation_dimensions(width: u32, height: u32, retro_grid: bool) -> (u32, u32) {
         let w = width.max(1);
         let h = height.max(1);
@@ -123,9 +144,48 @@ impl WgpuVisualizerRenderer {
         height: u32,
         retro_grid: bool,
     ) -> Self {
+        let sim_format = if device
+            .features()
+            .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+        {
+            wgpu::TextureFormat::R16Float
+        } else {
+            wgpu::TextureFormat::Rgba16Float
+        };
+        Self::new_with_sim_format(device, queue, width, height, retro_grid, sim_format)
+    }
+
+    pub fn new_with_sim_format(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        retro_grid: bool,
+        sim_format: wgpu::TextureFormat,
+    ) -> Self {
+        let resolved_sim_format = if sim_format == wgpu::TextureFormat::R16Float
+            && device
+                .features()
+                .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+        {
+            wgpu::TextureFormat::R16Float
+        } else {
+            wgpu::TextureFormat::Rgba16Float
+        };
+
+        let wgsl_src: std::borrow::Cow<'static, str> =
+            if resolved_sim_format == wgpu::TextureFormat::R16Float {
+                std::borrow::Cow::Owned(VISUALIZER_WGSL.replace(
+                    "output_scalar_tex: texture_storage_2d<rgba16float, write>",
+                    "output_scalar_tex: texture_storage_2d<r16float, write>",
+                ))
+            } else {
+                std::borrow::Cow::Borrowed(VISUALIZER_WGSL)
+            };
+
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("myekraken_visualizer_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(VISUALIZER_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl_src),
         });
 
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -191,7 +251,7 @@ impl WgpuVisualizerRenderer {
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::StorageTexture {
                         access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba16Float,
+                        format: resolved_sim_format,
                         view_dimension: wgpu::TextureViewDimension::D2,
                     },
                     count: None,
@@ -252,9 +312,10 @@ impl WgpuVisualizerRenderer {
         });
 
         let translate_pipeline = make_pipeline(device, &shader, &scalar_layout, "translate_kernel");
-        let feedback_pipeline = make_pipeline(device, &shader, &scalar_layout, "feedback_kernel");
-        let wave_pipeline = make_pipeline(device, &shader, &wave_layout, "wave_kernel");
-        let wave_tiled_pipeline = make_pipeline(device, &shader, &wave_layout, "wave_tiled_kernel");
+        let wave_fused_pipeline =
+            make_pipeline(device, &shader, &wave_layout, "wave_fused_kernel");
+        let wave_tiled_fused_pipeline =
+            make_pipeline(device, &shader, &wave_layout, "wave_tiled_fused_kernel");
         let present_pipeline = make_pipeline(device, &shader, &present_layout, "present_kernel");
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -288,24 +349,30 @@ impl WgpuVisualizerRenderer {
             mapped_at_creation: false,
         });
 
-        let common_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("common_bg"),
-            layout: &common_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&linear_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&nearest_sampler),
-                },
-            ],
-        });
+        let mk_common_bg = |label: &str, field_samp: &wgpu::Sampler| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &common_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(field_samp),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&nearest_sampler),
+                    },
+                ],
+            })
+        };
+        let common_bgs = [
+            mk_common_bg("common_bg_linear", &linear_sampler),
+            mk_common_bg("common_bg_nearest", &nearest_sampler),
+        ];
 
         let wave_extra_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("wave_extra_bg"),
@@ -329,7 +396,8 @@ impl WgpuVisualizerRenderer {
         let dw = width.max(1);
         let dh = height.max(1);
         let sim_size = Self::simulation_dimensions(dw, dh, retro_grid);
-        let (sim_textures, sim_views) = create_sim_textures(device, sim_size.0, sim_size.1);
+        let (sim_textures, sim_views) =
+            create_sim_textures(device, sim_size.0, sim_size.1, resolved_sim_format);
         let (present_texture, present_view) = create_present_texture(device, dw, dh);
         let sim_bgs = build_sim_bind_groups(device, &scalar_io_bgl, &sim_views);
         let present_bgs = build_present_bind_groups(
@@ -342,21 +410,21 @@ impl WgpuVisualizerRenderer {
 
         let renderer = Self {
             translate_pipeline,
-            feedback_pipeline,
-            wave_pipeline,
-            wave_tiled_pipeline,
+            wave_fused_pipeline,
+            wave_tiled_fused_pipeline,
             present_pipeline,
             common_bgl,
             scalar_io_bgl,
             wave_extra_bgl,
             present_io_bgl,
-            common_bg,
+            common_bgs,
             wave_extra_bg,
             uniform_buf,
             waveform_buf,
             table_buf,
             wave_state_buf,
             palette_buf,
+            sim_format: resolved_sim_format,
             sim_textures,
             sim_views,
             sim_bgs,
@@ -378,11 +446,20 @@ impl WgpuVisualizerRenderer {
                 sim_height: sim_size.1,
                 ..Default::default()
             },
-            uploaded_palette: None,
+            uploaded_palette_key: None,
             uploaded_table: None,
         };
         renderer.clear_sim_textures(queue);
         renderer
+    }
+
+    pub fn sim_format(&self) -> wgpu::TextureFormat {
+        self.sim_format
+    }
+
+    /// Returns the two ping-pong simulation views (`[0]`, `[1]`) for direct fused fragment presentation.
+    pub fn sim_view(&self, idx: usize) -> &wgpu::TextureView {
+        &self.sim_views[idx & 1]
     }
 
     /// Returns a linear `Rgba16Float` view of the present texture so `egui-wgpu`'s
@@ -409,6 +486,20 @@ impl WgpuVisualizerRenderer {
         height: u32,
         retro_grid: bool,
     ) -> bool {
+        let (present_recreated, _sim_recreated) =
+            self.ensure_size_detailed(device, queue, width, height, retro_grid);
+        present_recreated
+    }
+
+    /// Resizes drawable/simulation textures if needed. Returns `(present_recreated, sim_recreated)`.
+    pub fn ensure_size_detailed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        retro_grid: bool,
+    ) -> (bool, bool) {
         let dw = width.max(1);
         let dh = height.max(1);
         let target_sim = Self::simulation_dimensions(dw, dh, retro_grid);
@@ -423,6 +514,7 @@ impl WgpuVisualizerRenderer {
         }
 
         let mut present_recreated = false;
+        let mut sim_recreated = false;
         if need_present_resize {
             let (tex, view) = create_present_texture(device, dw, dh);
             self.present_texture = tex;
@@ -431,7 +523,8 @@ impl WgpuVisualizerRenderer {
             present_recreated = true;
         }
         if need_sim_resize {
-            let (textures, views) = create_sim_textures(device, target_sim.0, target_sim.1);
+            let (textures, views) =
+                create_sim_textures(device, target_sim.0, target_sim.1, self.sim_format);
             self.sim_textures = textures;
             self.sim_views = views;
             self.sim_bgs = build_sim_bind_groups(device, &self.scalar_io_bgl, &self.sim_views);
@@ -439,6 +532,7 @@ impl WgpuVisualizerRenderer {
             self.current_retro_grid = retro_grid;
             self.retained_index = 0;
             self.clear_sim_textures(queue);
+            sim_recreated = true;
         }
         if need_present_resize || need_sim_resize {
             self.present_bgs = build_present_bind_groups(
@@ -453,10 +547,48 @@ impl WgpuVisualizerRenderer {
         self.metrics.drawable_height = dh;
         self.metrics.sim_width = self.sim_size.0;
         self.metrics.sim_height = self.sim_size.1;
-        present_recreated
+        (present_recreated, sim_recreated)
     }
 
-    /// Executes the full alias-free Cthugha 4-pass frame and submits it to `queue`.
+    /// Encodes only the simulation passes (`translate` if enabled + fused `feedback+wave`) into
+    /// `encoder`, skipping `present_kernel` so mobile/TV callers can fuse palette lookup and
+    /// display transform directly into the swapchain fragment pass in a single `queue.submit()`.
+    ///
+    /// Returns `(sim_recreated, output_sim_index, palette_shift)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_sim_frame(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        config: &RenderConfiguration,
+        retro_grid: bool,
+        features: &AudioFeatureFrame,
+        waveform: &StereoWaveformFrame,
+        raw_dt: f32,
+    ) -> (bool, usize, u32) {
+        let (_present_recreated, sim_recreated) = self.ensure_size_detailed(
+            device,
+            queue,
+            self.drawable_size.0,
+            self.drawable_size.1,
+            retro_grid,
+        );
+        let (out_idx, palette_shift) = self.encode_sim_passes(
+            encoder,
+            queue,
+            config,
+            retro_grid,
+            features,
+            waveform,
+            raw_dt,
+            false,
+        );
+        (sim_recreated, out_idx, palette_shift)
+    }
+
+    /// Executes the full Cthugha compute pipeline (fused feedback+wave + CPU-baked palette present)
+    /// and submits it to `queue`.
     pub fn render_frame(
         &mut self,
         device: &wgpu::Device,
@@ -466,7 +598,7 @@ impl WgpuVisualizerRenderer {
         waveform: &StereoWaveformFrame,
         raw_dt: f32,
     ) -> bool {
-        let present_recreated = self.ensure_size(
+        let (present_recreated, _sim_recreated) = self.ensure_size_detailed(
             device,
             queue,
             self.drawable_size.0,
@@ -474,6 +606,47 @@ impl WgpuVisualizerRenderer {
             config.retro_grid,
         );
 
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("myekraken_frame_encoder"),
+        });
+
+        let (retained_out, _palette_shift) = self.encode_sim_passes(
+            &mut encoder,
+            queue,
+            config,
+            config.retro_grid,
+            features,
+            waveform,
+            raw_dt,
+            true,
+        );
+
+        let (dw, dh) = self.drawable_size;
+        let common_bg = &self.common_bgs[usize::from(config.retro_grid)];
+        dispatch_2d(
+            &mut encoder,
+            &self.present_pipeline,
+            &[common_bg, &self.present_bgs[retained_out]],
+            dw,
+            dh,
+        );
+
+        queue.submit(Some(encoder.finish()));
+        present_recreated
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_sim_passes(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        queue: &wgpu::Queue,
+        config: &RenderConfiguration,
+        retro_grid: bool,
+        features: &AudioFeatureFrame,
+        waveform: &StereoWaveformFrame,
+        raw_dt: f32,
+        upload_baked_palette: bool,
+    ) -> (usize, u32) {
         let clamped_dt = if raw_dt.is_finite() {
             raw_dt.clamp(1.0 / 240.0, 0.05)
         } else {
@@ -507,16 +680,24 @@ impl WgpuVisualizerRenderer {
             &config.parameters,
         );
 
-        let uniforms = ShaderRenderUniforms::from_config(
+        let mut uniforms = ShaderRenderUniforms::from_config_f64(
             config,
             self.frame,
             self.drawable_size.0,
             self.drawable_size.1,
             features,
             waveform.sequence,
-            Some(self.simulation_time as f32),
+            Some(self.simulation_time),
             Some(effective_speed),
         );
+        if retro_grid {
+            uniforms.render_flags |= myekraken_core::SHADER_FLAG_RETRO_GRID;
+        } else {
+            uniforms.render_flags &= !myekraken_core::SHADER_FLAG_RETRO_GRID;
+        }
+        if upload_baked_palette {
+            uniforms.render_flags |= SHADER_FLAG_PALETTE_BAKED;
+        }
 
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
         queue.write_buffer(
@@ -532,91 +713,97 @@ impl WgpuVisualizerRenderer {
             );
             self.uploaded_table = Some(config.intensity_table_values);
         }
-        let wave_state = self.wave_sim.shader_state();
+
+        let mut wave_state = self.wave_sim.shader_state();
+        wave_state.populate_precomp(&normalized_wave.buffer, &uniforms);
         queue.write_buffer(&self.wave_state_buf, 0, bytemuck::bytes_of(&wave_state));
-        let palette_rgba: [[f32; 4]; 256] = std::array::from_fn(|i| {
-            let s = config.palette_stops[i];
-            [s.red, s.green, s.blue, s.alpha]
-        });
-        if self.uploaded_palette.as_ref() != Some(&palette_rgba) {
-            queue.write_buffer(&self.palette_buf, 0, bytemuck::cast_slice(&palette_rgba));
-            self.uploaded_palette = Some(palette_rgba);
+
+        if upload_baked_palette {
+            let raw_palette: [[f32; 4]; 256] = std::array::from_fn(|i| {
+                let s = config.palette_stops[i];
+                [s.red, s.green, s.blue, s.alpha]
+            });
+            let gamma = uniforms.gamma.clamp(0.25, 4.0);
+            let key = (raw_palette, gamma.to_bits());
+            if self.uploaded_palette_key.as_ref() != Some(&key) {
+                let baked: [[f32; 4]; 256] = std::array::from_fn(|i| {
+                    let c = raw_palette[i];
+                    [
+                        linear_from_srgb_channel(c[0].max(0.0).powf(gamma).clamp(0.0, 1.0)),
+                        linear_from_srgb_channel(c[1].max(0.0).powf(gamma).clamp(0.0, 1.0)),
+                        linear_from_srgb_channel(c[2].max(0.0).powf(gamma).clamp(0.0, 1.0)),
+                        c[3],
+                    ]
+                });
+                queue.write_buffer(&self.palette_buf, 0, bytemuck::cast_slice(&baked));
+                self.uploaded_palette_key = Some(key);
+            }
         }
 
         let retained_in = self.retained_index;
         let retained_out = self.retained_index ^ 1;
         let (sw, sh) = self.sim_size;
-        let (dw, dh) = self.drawable_size;
+        let common_bg = &self.common_bgs[usize::from(retro_grid)];
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("myekraken_frame_encoder"),
-        });
+        let wave_pipeline = if wave_uses_tiled_kernel(config.wave_effect.shader_id()) {
+            &self.wave_tiled_fused_pipeline
+        } else {
+            &self.wave_fused_pipeline
+        };
 
         if config.translation_map != TranslationMap::None {
+            // 2-pass sim: translate (retained_in -> scratch) -> fused feedback+wave (scratch -> retained_out).
             dispatch_2d(
-                &mut encoder,
+                encoder,
                 &self.translate_pipeline,
-                &[&self.common_bg, &self.sim_bgs.translate[retained_in]],
+                &[common_bg, &self.sim_bgs.to_scratch[retained_in]],
                 sw,
                 sh,
             );
             dispatch_2d(
-                &mut encoder,
-                &self.feedback_pipeline,
-                &[&self.common_bg, &self.sim_bgs.to_scratch[retained_out]],
+                encoder,
+                wave_pipeline,
+                &[
+                    common_bg,
+                    &self.sim_bgs.from_scratch[retained_out],
+                    &self.wave_extra_bg,
+                ],
                 sw,
                 sh,
             );
         } else {
+            // 1-pass sim: fused feedback+wave directly (retained_in -> retained_out).
             dispatch_2d(
-                &mut encoder,
-                &self.feedback_pipeline,
-                &[&self.common_bg, &self.sim_bgs.to_scratch[retained_in]],
+                encoder,
+                wave_pipeline,
+                &[
+                    common_bg,
+                    &self.sim_bgs.ping_pong[retained_in],
+                    &self.wave_extra_bg,
+                ],
                 sw,
                 sh,
             );
         }
 
-        let wave_pipeline = if wave_uses_tiled_kernel(config.wave_effect.shader_id()) {
-            &self.wave_tiled_pipeline
-        } else {
-            &self.wave_pipeline
-        };
-        dispatch_2d(
-            &mut encoder,
-            wave_pipeline,
-            &[
-                &self.common_bg,
-                &self.sim_bgs.from_scratch[retained_out],
-                &self.wave_extra_bg,
-            ],
-            sw,
-            sh,
-        );
-
-        dispatch_2d(
-            &mut encoder,
-            &self.present_pipeline,
-            &[&self.common_bg, &self.present_bgs[retained_out]],
-            dw,
-            dh,
-        );
-
-        queue.submit(Some(encoder.finish()));
-
-        self.retained_index ^= 1;
+        self.retained_index = retained_out;
         self.frame = self.frame.wrapping_add(1);
         self.metrics.frame = self.frame;
         self.metrics.waveform_sequence = waveform.sequence;
-        present_recreated
+        (retained_out, uniforms.palette_shift)
     }
 
     fn clear_sim_textures(&self, queue: &wgpu::Queue) {
         let (w, h) = self.sim_size;
-        let zeros = vec![0u8; (w * h * 8) as usize];
+        let bpp: u32 = if self.sim_format == wgpu::TextureFormat::R16Float {
+            2
+        } else {
+            8
+        };
+        let zeros = vec![0u8; (w * h * bpp) as usize];
         let layout = wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(w * 8),
+            bytes_per_row: Some(w * bpp),
             rows_per_image: Some(h),
         };
         let extent = wgpu::Extent3d {
@@ -676,6 +863,15 @@ impl WgpuVisualizerRenderer {
     }
 }
 
+#[inline]
+fn linear_from_srgb_channel(srgb: f32) -> f32 {
+    if srgb < 0.04045 {
+        srgb / 12.92
+    } else {
+        ((srgb + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 fn storage_read_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -700,7 +896,10 @@ fn make_pipeline(
         layout: Some(layout),
         module: shader,
         entry_point: Some(entry_point),
-        compilation_options: Default::default(),
+        compilation_options: wgpu::PipelineCompilationOptions {
+            zero_initialize_workgroup_memory: false,
+            ..Default::default()
+        },
         cache: None,
     })
 }
@@ -709,6 +908,7 @@ fn create_sim_textures(
     device: &wgpu::Device,
     width: u32,
     height: u32,
+    format: wgpu::TextureFormat,
 ) -> ([wgpu::Texture; 3], [wgpu::TextureView; 3]) {
     let textures = std::array::from_fn(|i| {
         device.create_texture(&wgpu::TextureDescriptor {
@@ -725,7 +925,7 @@ fn create_sim_textures(
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::STORAGE_BINDING
                 | wgpu::TextureUsages::COPY_SRC
@@ -787,7 +987,7 @@ fn build_sim_bind_groups(
         })
     };
     SimBindGroups {
-        translate: [mk(0, 1), mk(1, 0)],
+        ping_pong: [mk(0, 1), mk(1, 0)],
         to_scratch: [mk(0, 2), mk(1, 2)],
         from_scratch: [mk(2, 0), mk(2, 1)],
     }

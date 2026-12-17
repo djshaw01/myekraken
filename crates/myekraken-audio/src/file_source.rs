@@ -82,6 +82,24 @@ impl FileAudioSource {
         sink: Arc<dyn RealtimeSampleSink>,
         on_event: Arc<dyn Fn(AudioSourceEvent) + Send + Sync>,
     ) -> Result<Self, AudioSourceError> {
+        Self::start_with_options(
+            path,
+            sink,
+            on_event,
+            true,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    pub fn start_with_options(
+        path: &Path,
+        sink: Arc<dyn RealtimeSampleSink>,
+        on_event: Arc<dyn Fn(AudioSourceEvent) + Send + Sync>,
+        loop_playback: bool,
+        paused: Arc<AtomicBool>,
+        finished: Arc<AtomicBool>,
+    ) -> Result<Self, AudioSourceError> {
         let file_sr = probe_file_sample_rate(path)?;
         let host = cpal::default_host();
         let device = host
@@ -94,10 +112,12 @@ impl FileAudioSource {
         let out_sr = default_cfg.sample_rate().0;
 
         let active = Arc::new(AtomicBool::new(true));
+        let decoder_eof = Arc::new(AtomicBool::new(false));
         let queue = Arc::new(Mutex::new(PcmQueue::new()));
 
-        // Background looping decoder thread (resamples linearly if file_sr != out_sr).
+        // Background decoder thread (resamples linearly if file_sr != out_sr).
         let dec_active = Arc::clone(&active);
+        let dec_eof = Arc::clone(&decoder_eof);
         let dec_queue = Arc::clone(&queue);
         let dec_path = PathBuf::from(path);
         let decoder_thread = thread::Builder::new()
@@ -204,11 +224,18 @@ impl FileAudioSource {
                             }
                         }
                     }
+                    if !loop_playback {
+                        dec_eof.store(true, Ordering::Release);
+                        break;
+                    }
                 }
             })
             .map_err(|e| AudioSourceError::Failed(format!("Could not spawn decoder: {e}")))?;
 
         let cb_active = Arc::clone(&active);
+        let cb_paused = Arc::clone(&paused);
+        let cb_eof = Arc::clone(&decoder_eof);
+        let cb_finished = Arc::clone(&finished);
         let cb_queue = Arc::clone(&queue);
         let host_counter = Arc::new(AtomicU64::new(1));
         let mut tap_left = vec![0.0_f32; 8192];
@@ -229,7 +256,7 @@ impl FileAudioSource {
                 &stream_cfg,
                 move |out: &mut [f32], _| {
                     let frames = out.len() / out_channels;
-                    if !cb_active.load(Ordering::Acquire) {
+                    if !cb_active.load(Ordering::Acquire) || cb_paused.load(Ordering::Acquire) {
                         out.fill(0.0);
                         return;
                     }
@@ -254,6 +281,9 @@ impl FileAudioSource {
                         }
                         q.read_pos += avail;
                         filled = avail;
+                        if avail == 0 && cb_eof.load(Ordering::Acquire) {
+                            cb_finished.store(true, Ordering::Release);
+                        }
                     }
                     for i in filled..frames {
                         let base = i * out_channels;

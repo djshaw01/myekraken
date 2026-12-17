@@ -1,5 +1,8 @@
 pub mod cpal_input;
 pub mod file_source;
+pub mod playlist;
+
+pub use playlist::{parse_m3u, PlaylistPlaybackStatus, PlaylistPlayerState, PlaylistTrack};
 #[cfg(target_os = "macos")]
 pub mod macos_screencap;
 
@@ -166,6 +169,58 @@ impl AudioCoordinator {
         match result {
             Ok(src) => {
                 self.active = Some(src);
+                self.status = AppStatus::Running;
+            }
+            Err(err) => {
+                self.status = AppStatus::Failed(err.to_string());
+            }
+        }
+        self.status.clone()
+    }
+
+    pub fn select_playlist_track<S>(
+        &mut self,
+        path: &Path,
+        display_name: &str,
+        sink: Arc<S>,
+        paused: Arc<std::sync::atomic::AtomicBool>,
+        finished: Arc<std::sync::atomic::AtomicBool>,
+    ) -> AppStatus
+    where
+        S: RealtimeSampleSink + AudioDiscontinuitySink + 'static,
+    {
+        self.generation = self.generation.wrapping_add(1);
+        let token = self.generation;
+        if let Some(mut old) = self.active.take() {
+            old.stop();
+        }
+        sink.reset(AudioDiscontinuityReason::SourceChanged);
+        self.selected = Some(AudioSourceDescriptor::File {
+            id: Uuid::new_v4(),
+            name: display_name.to_string(),
+            path: path.to_path_buf(),
+        });
+        self.status = AppStatus::RequestingPermission;
+
+        let err_slot = Arc::clone(&self.pending_error);
+        let on_event: Arc<dyn Fn(AudioSourceEvent) + Send + Sync> = Arc::new(move |ev| {
+            let AudioSourceEvent::Stopped(msg) = ev;
+            if let Ok(mut guard) = err_slot.lock() {
+                *guard = Some((token, msg));
+            }
+        });
+
+        let sample_sink: Arc<dyn RealtimeSampleSink> = sink;
+        match file_source::FileAudioSource::start_with_options(
+            path,
+            sample_sink,
+            on_event,
+            false,
+            paused,
+            finished,
+        ) {
+            Ok(src) => {
+                self.active = Some(Box::new(src));
                 self.status = AppStatus::Running;
             }
             Err(err) => {
